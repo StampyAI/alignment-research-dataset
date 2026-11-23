@@ -4,7 +4,7 @@ import logging
 import requests
 from tqdm import tqdm
 
-from align_data.common.html_dataset import RSSDataset, fetch_feed
+from align_data.common.html_dataset import InvalidFeedError, RSSDataset, fetch_feed
 
 logger = logging.getLogger(__name__)
 
@@ -31,16 +31,24 @@ class WordpressBlog(RSSDataset):
 
                 try:
                     feed = fetch_feed(paged_url)
-                except requests.exceptions.HTTPError as e:
+                except (requests.exceptions.RequestException, InvalidFeedError) as e:
+                    # If the first page fails, the feed itself is broken.
+                    if page_number == 1:
+                        raise
                     # WordPress answers /feed?paged=N past the last page with a 404,
-                    # so that is the end of pagination. A 404 on the first page means
-                    # the feed URL itself is broken, and anything else is a real error.
-                    if page_number > 1 and e.response is not None and e.response.status_code == 404:
+                    # so that is the normal end of pagination. Anything else is a real
+                    # failure, but the pages fetched so far are still good: keep them.
+                    response = getattr(e, "response", None)
+                    if response is not None and response.status_code == 404:
                         logger.info(
                             f"{self.name}: page {page_number} returned 404, stopping pagination"
                         )
-                        break
-                    raise
+                    else:
+                        logger.error(
+                            f"{self.name}: fetching page {page_number} failed, keeping the "
+                            f"{len(self.items)} posts from earlier pages: {type(e).__name__}: {e}"
+                        )
+                    break
                 title = feed.get("feed", {}).get("title")
                 if not title or title == prev_title:
                     break

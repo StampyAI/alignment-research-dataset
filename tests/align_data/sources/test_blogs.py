@@ -1,3 +1,4 @@
+import logging
 import os
 from unittest.mock import patch, Mock
 
@@ -1155,6 +1156,76 @@ def test_wordpress_blog_items_list_raises_when_feed_is_not_a_feed():
     with patch("requests.get", return_value=_resp(page)):
         with pytest.raises(InvalidFeedError):
             blog.items_list
+
+
+# A later page failing must not cost the pages already fetched (review of #263).
+# Only the first page failing means the feed itself is broken.
+
+_WP_PARKED = b"<!DOCTYPE html><html><head><title>Parked</title></head><body><p>Parked<br></body></html>"
+_WP_LATER_PAGE_FAILURES = {
+    "403": lambda: _resp(status=403),
+    "410": lambda: _resp(status=410),
+    "500": lambda: _resp(status=500),
+    "503": lambda: _resp(status=503),
+    "not-a-feed": lambda: _resp(_WP_PARKED),
+    "timeout": requests.exceptions.ReadTimeout("read timed out"),
+    "connection-error": requests.exceptions.ConnectionError("connection reset"),
+}
+
+
+def _wp_getter(pages):
+    """A fake `requests.get` serving `pages` by page number; an exception is raised instead."""
+
+    def getter(url, *args, **kwargs):
+        page = pages[int(url.rsplit("paged=", 1)[1])]
+        if isinstance(page, Exception):
+            raise page
+        return page() if callable(page) and not isinstance(page, Mock) else page
+
+    return getter
+
+
+@pytest.mark.parametrize("failure", _WP_LATER_PAGE_FAILURES.values(), ids=_WP_LATER_PAGE_FAILURES)
+@patch("align_data.common.retry.time.sleep")
+def test_wordpress_blog_items_list_keeps_earlier_pages_when_a_later_page_fails(
+    mock_sleep, failure, caplog
+):
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    pages = {
+        1: _resp(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
+        2: _resp(_wp_feed("Blog - Page 2", "https://www.bla.yudkowsky.net/post-2")),
+        3: failure,
+    }
+    with caplog.at_level(logging.INFO), patch("requests.get", _wp_getter(pages)):
+        assert blog.items_list == [
+            "https://www.bla.yudkowsky.net/post-1",
+            "https://www.bla.yudkowsky.net/post-2",
+        ]
+
+    # unlike the 404 that ends every WordPress feed, this is a failure and is logged as one
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "blog" in errors[0] and "page 3" in errors[0]
+
+
+@pytest.mark.parametrize("failure", _WP_LATER_PAGE_FAILURES.values(), ids=_WP_LATER_PAGE_FAILURES)
+@patch("align_data.common.retry.time.sleep")
+def test_wordpress_blog_items_list_raises_when_the_first_page_fails(mock_sleep, failure):
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    with patch("requests.get", _wp_getter({1: failure})):
+        with pytest.raises((requests.exceptions.RequestException, InvalidFeedError)):
+            blog.items_list
+
+
+def test_wordpress_blog_items_list_404_past_last_page_is_not_logged_as_an_error(caplog):
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    pages = {
+        1: _resp(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
+        2: _resp(status=404),
+    }
+    with caplog.at_level(logging.INFO), patch("requests.get", _wp_getter(pages)):
+        assert blog.items_list == ["https://www.bla.yudkowsky.net/post-1"]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 def test_deepmind_technical_items_list_passes_timeout():
