@@ -292,8 +292,8 @@ def test_format_datatime_ignore_timezone(dataset):
 
 # --- MultiDataset: one failing sub-dataset must not stop the others (#254) -----
 #
-# A MultiDataset runs its sub-datasets one after another. With `continue_on_error`
-# a sub-dataset that raises is skipped, the ones after it still run, and the run
+# A MultiDataset runs its sub-datasets one after another. With `skipped_dataset_errors`
+# a sub-dataset that raises one of those is skipped, the ones after it still run, and the run
 # is failed at the end by `finish()` so the failure is not silent. Without it (the
 # default) the first error still stops the run straight away, as before.
 
@@ -341,6 +341,10 @@ class _GroupedDataset(AlignmentDataset):
             raise RuntimeError(self.finish_error)
 
 
+# what the groups in these tests skip a sub-dataset for; the blogs skip for network errors
+_SKIPPED = (ConnectionError, ValueError)
+
+
 def _group(*datasets, **kwargs):
     return MultiDataset(name="group", datasets=list(datasets), **kwargs)
 
@@ -354,7 +358,7 @@ def test_multidataset_continues_past_a_sub_dataset_that_cannot_list_its_items():
         _GroupedDataset(name="first", nums=[1, 2]),
         _GroupedDataset(name="dead", nums=[3, 4], fail_listing=True),
         _GroupedDataset(name="last", nums=[5, 6]),
-        continue_on_error=True,
+        skipped_dataset_errors=_SKIPPED,
     )
     articles = list(group.fetch_entries())
     assert _numbers(articles) == [1, 2, 5, 6]
@@ -368,7 +372,7 @@ def test_multidataset_keeps_what_a_sub_dataset_yielded_before_it_failed():
         _GroupedDataset(name="first", nums=[1, 2]),
         _GroupedDataset(name="flaky", nums=[3, 4, 5], fail_on=4),
         _GroupedDataset(name="last", nums=[6]),
-        continue_on_error=True,
+        skipped_dataset_errors=_SKIPPED,
     )
     assert _numbers(group.fetch_entries()) == [1, 2, 3, 6]
 
@@ -380,7 +384,7 @@ def test_multidataset_finish_fails_the_run_naming_what_failed_to_fetch():
         _GroupedDataset(name="flaky", nums=[3], fail_on=3),
         _GroupedDataset(name="last", nums=[4]),
     ]
-    group = _group(*datasets, continue_on_error=True)
+    group = _group(*datasets, skipped_dataset_errors=_SKIPPED)
     list(group.fetch_entries())
     with pytest.raises(RuntimeError) as err:
         group.finish()
@@ -396,7 +400,7 @@ def test_multidataset_finish_reports_fetch_and_finish_failures_together():
     group = _group(
         _GroupedDataset(name="dead", nums=[1], fail_listing=True),
         _GroupedDataset(name="last", nums=[2], finish_error="last: too many failed"),
-        continue_on_error=True,
+        skipped_dataset_errors=_SKIPPED,
     )
     list(group.fetch_entries())
     with pytest.raises(RuntimeError, match="dead is unreachable.*last: too many failed"):
@@ -407,7 +411,7 @@ def test_multidataset_finish_passes_when_nothing_failed():
     group = _group(
         _GroupedDataset(name="first", nums=[1]),
         _GroupedDataset(name="last", nums=[2]),
-        continue_on_error=True,
+        skipped_dataset_errors=_SKIPPED,
     )
     assert _numbers(group.fetch_entries()) == [1, 2]
     group.finish()
@@ -415,7 +419,7 @@ def test_multidataset_finish_passes_when_nothing_failed():
 
 def test_multidataset_logs_the_failure_when_it_happens(caplog):
     group = _group(
-        _GroupedDataset(name="dead", nums=[1], fail_listing=True), continue_on_error=True
+        _GroupedDataset(name="dead", nums=[1], fail_listing=True), skipped_dataset_errors=_SKIPPED
     )
     with caplog.at_level("ERROR"):
         list(group.fetch_entries())
@@ -443,10 +447,58 @@ def test_multidataset_stops_at_the_first_error_by_default():
 def test_multidataset_does_not_swallow_an_interrupted_run():
     """Only errors are isolated: stopping the run (Ctrl-C, a cancelled job) still stops it."""
     dataset = _GroupedDataset(name="first", nums=[1])
-    group = _group(dataset, _GroupedDataset(name="last", nums=[2]), continue_on_error=True)
+    group = _group(dataset, _GroupedDataset(name="last", nums=[2]), skipped_dataset_errors=_SKIPPED)
     with patch.object(_GroupedDataset, "process_entry", side_effect=KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             list(group.fetch_entries())
+
+
+def test_multidataset_only_skips_a_sub_dataset_for_the_listed_errors():
+    """An error that is not about one source (the database being down, a bug) is not
+    repeated once per sub-dataset: it stops the run straight away (review of #263)."""
+    last = _GroupedDataset(name="last", nums=[3])
+    group = _group(
+        _GroupedDataset(name="first", nums=[1]),
+        _GroupedDataset(name="broken", nums=[2]),
+        last,
+        skipped_dataset_errors=(ConnectionError,),
+    )
+    seen = []
+    with patch.object(
+        _GroupedDataset,
+        "_load_outputted_items",
+        side_effect=[set(), RuntimeError("database is down"), set()],
+    ):
+        with pytest.raises(RuntimeError, match="database is down"):
+            for article in group.fetch_entries():
+                seen.append(article.meta["number"])
+    assert seen == [1]
+
+
+def test_multidataset_forgets_the_failures_of_an_earlier_run():
+    """The group object outlives a run (it sits in the module-level registry), so a second
+    fetch in the same process must not report the first one's failures again."""
+    flaky = _GroupedDataset(name="flaky", nums=[1], fail_listing=True)
+    group = _group(flaky, _GroupedDataset(name="last", nums=[2]), skipped_dataset_errors=_SKIPPED)
+
+    list(group.fetch_entries())
+    with pytest.raises(RuntimeError, match="flaky"):
+        group.finish()
+
+    flaky.fail_listing = False
+    assert _numbers(group.fetch_entries()) == [1, 2]
+    group.finish()
+
+
+def test_multidataset_reports_a_failure_once_per_run():
+    group = _group(
+        _GroupedDataset(name="dead", nums=[1], fail_listing=True), skipped_dataset_errors=_SKIPPED
+    )
+    list(group.fetch_entries())
+    list(group.fetch_entries())
+    with pytest.raises(RuntimeError) as err:
+        group.finish()
+    assert str(err.value).count("dead is unreachable") == 1
 
 
 def test_fetch_entries_does_not_skip_failing_items_by_default(numbers_dataset):

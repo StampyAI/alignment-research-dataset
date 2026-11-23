@@ -10,7 +10,7 @@ from bs4 import BeautifulSoup
 from dateutil.parser import parse
 
 from align_data import settings
-from align_data.common.alignment_dataset import MultiDataset
+from align_data.common.alignment_dataset import AlignmentDataset, MultiDataset
 from align_data.common.html_dataset import HTMLDataset, InvalidFeedError, RSSDataset
 from align_data.sources.blogs import (
     BLOG_DATASETS,
@@ -1348,7 +1348,7 @@ def test_blogs_run_fetches_the_blogs_after_one_whose_articles_keep_failing(mock_
             HTMLDataset(name="stalled", url="https://stalled.bla"),
             HTMLDataset(name="alive", url="https://alive.bla"),
         ],
-        continue_on_error=True,
+        skipped_dataset_errors=(requests.exceptions.RequestException, InvalidFeedError),
     )
     with patch("requests.get", side_effect=get), patch.object(
         HTMLDataset, "_load_outputted_items", return_value=set()
@@ -1374,10 +1374,24 @@ def test_only_the_blogs_group_continues_past_a_failing_source():
     def multi(registry):
         return [d for d in registry if isinstance(d, MultiDataset)]
 
-    assert [d.continue_on_error for d in multi(BLOG_REGISTRY)] == [True]
+    # for the blogs: a network failure or a feed that is not a feed, nothing broader
+    assert [d.skipped_dataset_errors for d in multi(BLOG_REGISTRY)] == [
+        (requests.exceptions.RequestException, InvalidFeedError)
+    ]
     others = multi(AGISF_DATASETS) + multi(ARTICLES_REGISTRY) + multi(YOUTUBE_REGISTRY)
     assert len(others) == 3
-    assert not any(d.continue_on_error for d in others)
+    assert not any(d.skipped_dataset_errors for d in others)
+
+
+def test_blogs_run_stops_for_an_error_that_is_not_a_network_failure():
+    """E.g. the database being down: not one traceback per blog, the run just stops."""
+    blogs = _blogs_multidataset()
+    with patch.object(
+        AlignmentDataset, "_load_outputted_items", side_effect=RuntimeError("database is down")
+    ) as load:
+        with pytest.raises(RuntimeError, match="database is down"):
+            list(blogs.fetch_entries())
+    assert load.call_count == 1
 
 
 @patch("align_data.common.retry.time.sleep")
@@ -1402,7 +1416,7 @@ def test_blogs_run_fetches_the_blogs_after_a_dead_feed(mock_sleep):
             RSSDataset(name="gone", url="https://gone.bla"),
             RSSDataset(name="alive", url="https://alive.bla"),
         ],
-        continue_on_error=True,
+        skipped_dataset_errors=(requests.exceptions.RequestException, InvalidFeedError),
     )
     with patch("requests.get", side_effect=get), patch.object(
         RSSDataset, "_load_outputted_items", return_value=set()

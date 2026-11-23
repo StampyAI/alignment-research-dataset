@@ -4,7 +4,7 @@ import logging
 import time
 from dataclasses import dataclass, field, KW_ONLY
 from pathlib import Path
-from typing import Iterable, List, Optional, Set, Tuple, Generator
+from typing import Iterable, List, Optional, Set, Tuple, Type, Generator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
@@ -326,13 +326,15 @@ class SummaryDataset(AlignmentDataset):
 class MultiDataset(AlignmentDataset):
     datasets: List[AlignmentDataset]
 
-    continue_on_error: bool = False
-    """Whether a sub-dataset that raises while fetching is skipped so the ones after it
-    still run. The run is then failed at the end, by `finish()`. Meant for groups of
-    unrelated sites, where one being down says nothing about the others."""
+    skipped_dataset_errors: Tuple[Type[Exception], ...] = ()
+    """The exceptions for which a sub-dataset that raises while fetching is skipped, so that
+    the ones after it still run. The run is then failed at the end, by `finish()`. Meant for
+    groups of unrelated sites, where one being down says nothing about the others: list the
+    errors that are about one site (it is unreachable, its feed is broken), not ones that
+    would hit every sub-dataset alike. Empty by default: the first error stops the run."""
 
     _fetch_errors: List[str] = field(default_factory=list, init=False, repr=False)
-    """The sub-datasets skipped because of `continue_on_error`, for `finish()` to report."""
+    """The sub-datasets skipped in the current fetch, for `finish()` to report."""
 
     @property
     def names(self):
@@ -370,6 +372,8 @@ class MultiDataset(AlignmentDataset):
             raise RuntimeError("; ".join(errors))
 
     def fetch_entries(self):
+        # This object outlives a run (the registries are module-level), so start afresh.
+        self._fetch_errors = []
         for dataset in self.datasets:
             try:
                 for article in dataset.fetch_entries():
@@ -378,9 +382,7 @@ class MultiDataset(AlignmentDataset):
                         article.source = self.name
                     logger.info(f"Yielding article from {article.source}")
                     yield article
-            except Exception as e:
-                if not self.continue_on_error:
-                    raise
+            except self.skipped_dataset_errors as e:
                 # Correct or loud: carry on with the other sub-datasets, and let
                 # finish() fail the run so this one doesn't go unnoticed.
                 logger.exception(f"{self.name}: fetching {dataset.name} failed, skipping it")

@@ -1,3 +1,5 @@
+import requests
+
 from align_data.sources.blogs.wp_blog import WordpressBlog
 from align_data.sources.blogs.gwern_blog import GwernBlog
 from align_data.sources.blogs.blogs import (
@@ -14,6 +16,7 @@ from align_data.sources.blogs.blogs import (
 from align_data.sources.blogs.substack_blog import SubstackBlog
 from align_data.sources.articles.parsers import MediumParser
 from align_data.common.alignment_dataset import MultiDataset
+from align_data.common.html_dataset import InvalidFeedError
 
 
 BLOG_DATASETS = [
@@ -69,6 +72,11 @@ BLOG_DATASETS = [
 
 
 BLOG_REGISTRY = [
-    # The blogs are unrelated sites: one of them being down must not stop the rest.
-    MultiDataset(name="blogs", datasets=BLOG_DATASETS, continue_on_error=True),
+    # The blogs are unrelated sites: one of them being unreachable, or its feed being
+    # broken, must not stop the rest.
+    MultiDataset(
+        name="blogs",
+        datasets=BLOG_DATASETS,
+        skipped_dataset_errors=(requests.exceptions.RequestException, InvalidFeedError),
+    ),
 ]
