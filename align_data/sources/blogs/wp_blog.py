@@ -44,8 +44,8 @@ class WordpressBlog(RSSDataset):
                             f"{self.name}: page {page_number} returned 404, stopping pagination"
                         )
                     else:
-                        logger.error(
-                            f"{self.name}: fetching page {page_number} failed, keeping the "
+                        self.add_problem(
+                            f"fetching page {page_number} failed, keeping the "
                             f"{len(self.items)} posts from earlier pages: {type(e).__name__}: {e}"
                         )
                     break

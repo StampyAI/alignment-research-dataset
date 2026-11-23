@@ -127,8 +127,8 @@ class DeepMindTechnicalBlog(HTMLDataset):
                     # the pages listed so far are still good: keep them.
                     if page == 1:
                         raise
-                    logger.error(
-                        f"{self.name}: fetching page {page} failed, keeping the "
+                    self.add_problem(
+                        f"fetching page {page} failed, keeping the "
                         f"{len(articles)} posts from earlier pages: {type(e).__name__}: {e}"
                     )
                     break

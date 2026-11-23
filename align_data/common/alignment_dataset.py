@@ -17,11 +17,47 @@ import jsonlines
 from dateutil.parser import parse, ParserError
 from tqdm import tqdm
 
+from align_data import settings
 from align_data.db.models import Article, Summary
 from align_data.db.session import make_session
 from align_data.common.formatters import normalize_url, article_dict
 
 logger = logging.getLogger(__name__)
+
+
+def failure_report(name: str, failed: List[Tuple[str, str]], partial: List[Tuple[str, str]]) -> str:
+    """The Markdown body of the standing issue about the sources `name` could not fetch.
+
+    `failed` and `partial` are (source, what went wrong) pairs: the sources that were not
+    fetched at all, and the ones that were fetched except for some posts. Empty when both
+    are, which is how a clean run is told apart.
+    """
+    if not failed and not partial:
+        return ""
+
+    def section(title, items):
+        if not items:
+            return []
+        return ["", f"### {title} ({len({source for source, _ in items})})", ""] + [
+            f"- **{source}**: {_inert(problem)}" for source, problem in items
+        ]
+
+    lines = [
+        f"The last `{name}` fetch could not get everything. The fetch job rewrites this "
+        "issue on every run and closes it after a run without failures.",
+        *section("Sources that could not be fetched", failed),
+        *section("Sources fetched only in part", partial),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _inert(text: str, limit: int = 500) -> str:
+    """`text` as one line of inline code, so that an error message (which can quote a
+    remote server) cannot add markup, break out of its list item or mention anyone."""
+    text = " ".join(str(text).split()).replace("`", "'")
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return f"`{text}`"
 
 
 @dataclass
@@ -43,6 +79,9 @@ class AlignmentDataset:
     # Internal housekeeping variables
     _outputted_items: Set[str] = field(default_factory=set, init=False)
     """A set of the ids of all previously processed items."""
+
+    _problems: List[str] = field(default_factory=list, init=False, repr=False)
+    """What went wrong in the current fetch without stopping it, for the end of the run."""
 
     done_key = "id"
     """The key of the entry to use as the id when checking if already processed."""
@@ -232,6 +271,8 @@ class AlignmentDataset:
 
     def fetch_entries(self) -> Generator[Article, None, None]:
         """Get all entries to be written to the file."""
+        # This object can outlive a run (the registries are module-level), so start afresh.
+        self._problems = []
         failures_in_a_row = 0
         for item in tqdm(self.unprocessed_items(), desc=f"Processing {self.name}"):
             try:
@@ -240,7 +281,7 @@ class AlignmentDataset:
                 # The item is not stored, so the next run will try it again.
                 failures_in_a_row += 1
                 key = self.get_item_key(item)
-                logger.error(f"{self.name}: could not fetch {key}: {type(e).__name__}: {e}")
+                self.add_problem(f"could not fetch {key}: {type(e).__name__}: {e}")
                 if failures_in_a_row >= self.max_item_failures_in_a_row:
                     logger.error(
                         f"{self.name}: {failures_in_a_row} items failed in a row, giving up"
@@ -269,8 +310,21 @@ class AlignmentDataset:
         """Process a single entry."""
         raise NotImplementedError
 
+    def add_problem(self, problem: str):
+        """Record something that went wrong in this fetch without stopping it, e.g. a post
+        that was skipped. Correct or loud: it is logged now and reported when the run ends."""
+        logger.error(f"{self.name}: {problem}")
+        self._problems.append(problem)
+
+    def take_problems(self) -> List[str]:
+        """Hand over the recorded problems to a caller that will report them itself."""
+        problems, self._problems = self._problems, []
+        return problems
+
     def finish(self):
         """Called after a fetch has been written. Raise to fail the run."""
+        if problems := self.take_problems():
+            raise RuntimeError("; ".join(f"{self.name}: {problem}" for problem in problems))
 
     @staticmethod
     def _format_datetime(date: datetime) -> str:
@@ -333,8 +387,8 @@ class MultiDataset(AlignmentDataset):
     errors that are about one site (it is unreachable, its feed is broken), not ones that
     would hit every sub-dataset alike. Empty by default: the first error stops the run."""
 
-    _fetch_errors: List[str] = field(default_factory=list, init=False, repr=False)
-    """The sub-datasets skipped in the current fetch, for `finish()` to report."""
+    _fetch_errors: List[Tuple[str, str]] = field(default_factory=list, init=False, repr=False)
+    """The sub-datasets skipped in the current fetch and why, for `finish()` to report."""
 
     @property
     def names(self):
@@ -362,12 +416,37 @@ class MultiDataset(AlignmentDataset):
         article.source = self.name
 
     def finish(self):
-        errors = list(self._fetch_errors)
+        """Report what could not be fetched, and fail the run unless that was reported.
+
+        A group that carries on past a failing source writes its fetch failures to
+        `settings.FETCH_FAILURES_FILE` when that is set, for the fetch workflow to turn
+        into a standing issue, and does not fail the run for them: a source that stays
+        dead would otherwise turn every run red until red means nothing. The file is
+        written after a clean run too, empty, so that "nothing failed" can be told from
+        "never got this far". In every other case the failures fail the run.
+        """
+        failed = list(self._fetch_errors)
+        failed_names = {name for name, _ in failed}
+        partial, errors = [], []
         for dataset in self.datasets:
+            problems = dataset.take_problems()
+            if dataset.name not in failed_names:
+                partial += [(dataset.name, problem) for problem in problems]
             try:
                 dataset.finish()
             except Exception as e:
                 errors.append(str(e))
+
+        if self.skipped_dataset_errors and settings.FETCH_FAILURES_FILE:
+            report = failure_report(self.name, failed, partial)
+            Path(settings.FETCH_FAILURES_FILE).write_text(report, encoding="utf-8")
+            if report:
+                logger.error(
+                    f"{self.name}: {len(failed)} sources failed and {len(partial)} other "
+                    f"problems, written to {settings.FETCH_FAILURES_FILE}"
+                )
+        else:
+            errors = [f"{source}: {problem}" for source, problem in failed + partial] + errors
         if errors:
             raise RuntimeError("; ".join(errors))
 
@@ -384,6 +463,6 @@ class MultiDataset(AlignmentDataset):
                     yield article
             except self.skipped_dataset_errors as e:
                 # Correct or loud: carry on with the other sub-datasets, and let
-                # finish() fail the run so this one doesn't go unnoticed.
+                # finish() report this one so it doesn't go unnoticed.
                 logger.exception(f"{self.name}: fetching {dataset.name} failed, skipping it")
-                self._fetch_errors.append(f"{dataset.name}: {type(e).__name__}: {e}")
+                self._fetch_errors.append((dataset.name, f"{type(e).__name__}: {e}"))

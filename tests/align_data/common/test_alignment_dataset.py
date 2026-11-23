@@ -6,7 +6,8 @@ from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List
-from align_data.common.alignment_dataset import AlignmentDataset, MultiDataset
+from align_data import settings
+from align_data.common.alignment_dataset import AlignmentDataset, MultiDataset, failure_report
 
 
 @pytest.fixture
@@ -512,3 +513,172 @@ def test_fetch_entries_does_not_skip_failing_items_by_default(numbers_dataset):
     with patch.object(numbers_dataset, "process_entry", side_effect=process_entry):
         with pytest.raises(requests.exceptions.ReadTimeout):
             list(numbers_dataset.fetch_entries())
+
+
+# --- Problems that did not stop a fetch, and where they are reported (review of #263) ---
+#
+# A post that was skipped, or a listing that stopped early, must not be visible in the
+# job log only. A dataset collects these; at the end of the run they either fail the
+# run or, for a group that skips failing sources (the blogs), go into a report file
+# that the fetch workflow turns into one standing GitHub issue.
+
+
+class _FlakyNumbers(_GroupedDataset):
+    """Skips an item that fails, the way the HTML datasets skip a post."""
+
+    skipped_item_errors = (ValueError,)
+    max_item_failures_in_a_row = 2
+
+
+def test_fetch_entries_records_the_items_it_skipped():
+    dataset = _FlakyNumbers(name="flaky", nums=[1, 2, 3], fail_on=2)
+    assert _numbers(dataset.fetch_entries()) == [1, 3]
+    assert dataset.take_problems() == ["could not fetch 2: ValueError: cannot process 2"]
+    # taken means handed over: whoever took them reports them
+    assert dataset.take_problems() == []
+
+
+def test_fetch_entries_forgets_the_problems_of_an_earlier_run():
+    dataset = _FlakyNumbers(name="flaky", nums=[1, 2, 3], fail_on=2)
+    list(dataset.fetch_entries())
+    dataset.fail_on = None
+    assert _numbers(dataset.fetch_entries()) == [1, 2, 3]
+    assert dataset.take_problems() == []
+
+
+def test_finish_fails_the_run_when_items_were_skipped(numbers_dataset):
+    """A dataset on its own has no one else to report to: what it fetched is stored, and
+    the run then fails naming what it skipped."""
+    numbers_dataset.skipped_item_errors = (ValueError,)
+
+    def process_entry(item):
+        raise ValueError(f"cannot process {item}")
+
+    with patch.object(numbers_dataset, "_load_outputted_items", return_value=set()):
+        with patch.object(numbers_dataset, "process_entry", side_effect=process_entry):
+            numbers_dataset.nums = [7]
+            assert list(numbers_dataset.fetch_entries()) == []
+    with pytest.raises(RuntimeError, match="numbers: could not fetch 7: ValueError"):
+        numbers_dataset.finish()
+
+
+def test_finish_passes_when_nothing_was_skipped(numbers_dataset):
+    with patch.object(numbers_dataset, "_load_outputted_items", return_value=set()):
+        list(numbers_dataset.fetch_entries())
+    numbers_dataset.finish()
+
+
+def _troubled_group(**kwargs):
+    return _group(
+        _GroupedDataset(name="first", nums=[1]),
+        _GroupedDataset(name="dead", nums=[2], fail_listing=True),
+        _FlakyNumbers(name="flaky", nums=[3, 4, 5], fail_on=4),
+        _GroupedDataset(name="last", nums=[6]),
+        skipped_dataset_errors=_SKIPPED,
+        **kwargs,
+    )
+
+
+def test_multidataset_finish_fails_the_run_naming_skipped_items_too():
+    group = _troubled_group()
+    assert _numbers(group.fetch_entries()) == [1, 3, 5, 6]
+    with pytest.raises(RuntimeError) as err:
+        group.finish()
+    assert "dead: ConnectionError: dead is unreachable" in str(err.value)
+    assert "flaky: could not fetch 4: ValueError: cannot process 4" in str(err.value)
+
+
+def test_multidataset_writes_a_report_instead_of_failing_when_given_a_file(tmp_path):
+    report = tmp_path / "failures.md"
+    group = _troubled_group()
+    list(group.fetch_entries())
+    with patch.object(settings, "FETCH_FAILURES_FILE", str(report)):
+        group.finish()
+
+    text = report.read_text()
+    assert "could not be fetched (1)" in text
+    assert "- **dead**: `ConnectionError: dead is unreachable`" in text
+    assert "fetched only in part (1)" in text
+    assert "- **flaky**: `could not fetch 4: ValueError: cannot process 4`" in text
+    assert "**first**" not in text and "**last**" not in text
+    # the dead one comes before the partial one
+    assert text.index("**dead**") < text.index("**flaky**")
+
+
+def test_multidataset_writes_an_empty_report_after_a_clean_run(tmp_path):
+    """Empty means clean. A missing file means the run never got to the end, which the
+    workflow must be able to tell apart so that a crash does not close the issue."""
+    report = tmp_path / "failures.md"
+    report.write_text("left over from an earlier run")
+    group = _group(
+        _GroupedDataset(name="first", nums=[1]), skipped_dataset_errors=_SKIPPED
+    )
+    list(group.fetch_entries())
+    with patch.object(settings, "FETCH_FAILURES_FILE", str(report)):
+        group.finish()
+    assert report.read_text() == ""
+
+
+def test_multidataset_report_lists_a_failed_source_once(tmp_path):
+    """A source given up on after failures in a row has skipped items too. It is listed as
+    failed, not also as fetched in part."""
+    report = tmp_path / "failures.md"
+    group = _group(
+        _FlakyNumbers(name="stalled", nums=[1, 2, 3], fail_on=None),
+        skipped_dataset_errors=_SKIPPED,
+    )
+    with patch.object(_FlakyNumbers, "process_entry", side_effect=ValueError("timed out")):
+        assert list(group.fetch_entries()) == []
+    with patch.object(settings, "FETCH_FAILURES_FILE", str(report)):
+        group.finish()
+    text = report.read_text()
+    assert text.count("**stalled**") == 1
+    assert "could not be fetched (1)" in text and "only in part" not in text
+
+
+def test_multidataset_still_fails_for_a_finish_error_when_given_a_file(tmp_path):
+    """Only fetch failures go to the report. A sub-dataset's own finish() failing is
+    something else and still fails the run."""
+    report = tmp_path / "failures.md"
+    group = _group(
+        _GroupedDataset(name="dead", nums=[1], fail_listing=True),
+        _GroupedDataset(name="last", nums=[2], finish_error="last: too many failed"),
+        skipped_dataset_errors=_SKIPPED,
+    )
+    list(group.fetch_entries())
+    with patch.object(settings, "FETCH_FAILURES_FILE", str(report)):
+        with pytest.raises(RuntimeError) as err:
+            group.finish()
+    assert str(err.value) == "last: too many failed"
+    assert "**dead**" in report.read_text()
+
+
+def test_multidataset_that_skips_nothing_ignores_the_report_file(tmp_path):
+    """The report is for groups that carry on past a failing source. Any other group has
+    stopped at the first error already, and fails for its skipped items as before."""
+    report = tmp_path / "failures.md"
+    group = _group(_FlakyNumbers(name="flaky", nums=[3, 4, 5], fail_on=4))
+    list(group.fetch_entries())
+    with patch.object(settings, "FETCH_FAILURES_FILE", str(report)):
+        with pytest.raises(RuntimeError, match="flaky: could not fetch 4"):
+            group.finish()
+    assert not report.exists()
+
+
+def test_failure_report_keeps_error_text_inert():
+    """Error text comes from other people's servers: it must not be able to add markup,
+    break the list or mention anyone on GitHub."""
+    text = failure_report(
+        "blogs",
+        failed=[("evil", "HTTPError: `rm`\n- **fake**: ok @someone <b>hi</b>")],
+        partial=[("long", "x" * 2000)],
+    )
+    lines = text.splitlines()
+    evil = next(line for line in lines if line.startswith("- **evil**"))
+    assert evil == "- **evil**: `HTTPError: 'rm' - **fake**: ok @someone <b>hi</b>`"
+    assert len(next(line for line in lines if line.startswith("- **long**"))) < 600
+    assert sum(line.startswith("- ") for line in lines) == 2
+
+
+def test_failure_report_is_empty_when_nothing_failed():
+    assert failure_report("blogs", failed=[], partial=[]) == ""
