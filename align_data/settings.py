@@ -90,8 +90,8 @@ PINECONE_NAMESPACE = os.environ.get(
 LW_GRAPHQL_ACCESS = os.environ.get("LW_GRAPHQL_ACCESS")
 
 ### MISCELLANEOUS ###
-# Seconds before a blog/feed HTTP fetch gives up. Without one, a server that
-# accepts the connection and then stalls blocks the daily run forever (#254).
+# Seconds before an HTTP fetch (blogs, feeds, Coda) gives up. Without one, a server
+# that accepts the connection and then stalls blocks the daily run forever (#254).
 REQUEST_TIMEOUT = 30
 
 # Where a group of sources that carries on past a failing one (the blogs) writes the

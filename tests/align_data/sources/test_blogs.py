@@ -5,7 +5,6 @@ from unittest.mock import patch, Mock
 import feedparser
 import pytest
 import requests
-from requests.structures import CaseInsensitiveDict
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
 
@@ -435,7 +434,7 @@ def test_medium_process_entry():
         }
 
 
-def test_substack_blog_process_entry():
+def test_substack_blog_process_entry(fake_response):
     dataset = SubstackBlog(name="blog", url="https://blog.substack.com")
     contents = {
         "entries": [
@@ -450,7 +449,7 @@ def test_substack_blog_process_entry():
         ]
     }
     # Setup the items list contents
-    with patch("requests.get", return_value=_resp()), patch(
+    with patch("requests.get", return_value=fake_response()), patch(
         "feedparser.parse", return_value=contents
     ):
         dataset.items_list
@@ -961,13 +960,13 @@ def test_heim_blog_is_registered_in_blogs():
 
 
 @pytest.fixture
-def heim_blog():
+def heim_blog(fake_response):
     # A fresh instance, so that nothing leaks into the shared one in BLOG_DATASETS
     dataset = GhostBlog(name="heim_blog", url="https://blog.heim.xyz", authors=["Lennart Heim"])
     # Serve the saved feed instead of hitting the network
     with open(HEIM_FEED, "rb") as f:
         feed = f.read()
-    with patch("requests.get", return_value=_resp(feed)) as mock_get:
+    with patch("requests.get", return_value=fake_response(feed)) as mock_get:
         dataset.items_list
     mock_get.assert_called_once()
     assert mock_get.call_args.args[0] == "https://blog.heim.xyz/rss/"
@@ -1092,21 +1091,6 @@ def test_ghost_blog_get_text_missing(item):
 # --- Network timeouts and loud feed failures (#254) ---------------------------
 
 
-def _resp(content=b"", status=200, url="http://feed.invalid/rss.xml", content_type=None):
-    """A fake `requests.Response` whose `raise_for_status` raises on 4xx/5xx like the real one.
-
-    `url` is the final URL after redirects, as on a real response; `content_type` is the
-    Content-Type header, left out of the headers when None.
-    """
-    headers = CaseInsensitiveDict({"Content-Type": content_type} if content_type else {})
-    resp = Mock(content=content, status_code=status, url=url, headers=headers)
-    if status >= 400:
-        resp.raise_for_status.side_effect = requests.exceptions.HTTPError(
-            f"{status} error", response=resp
-        )
-    return resp
-
-
 def _wp_feed(title, link):
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
@@ -1119,14 +1103,14 @@ def _wp_feed(title, link):
 """.encode()
 
 
-def test_wordpress_blog_items_list_stops_on_404_past_last_page():
+def test_wordpress_blog_items_list_stops_on_404_past_last_page(fake_response):
     """WordPress answers `/feed?paged=N` past the last page with a 404 (checked live
     2026-11-11). That 404 ends pagination and must not be mistaken for a dead feed."""
     blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
     pages = {
-        1: _resp(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
-        2: _resp(_wp_feed("Blog - Page 2", "https://www.bla.yudkowsky.net/post-2")),
-        3: _resp(status=404),
+        1: fake_response(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
+        2: fake_response(_wp_feed("Blog - Page 2", "https://www.bla.yudkowsky.net/post-2")),
+        3: fake_response(status=404),
     }
 
     def getter(url, *args, **kwargs):
@@ -1140,20 +1124,20 @@ def test_wordpress_blog_items_list_stops_on_404_past_last_page():
         ]
 
 
-def test_wordpress_blog_items_list_raises_when_feed_is_dead():
+def test_wordpress_blog_items_list_raises_when_feed_is_dead(fake_response):
     """A 404 on the *first* page means the feed URL is broken: loud, not an empty blog."""
     blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
-    with patch("requests.get", return_value=_resp(status=404)):
+    with patch("requests.get", return_value=fake_response(status=404)):
         with pytest.raises(requests.exceptions.HTTPError):
             blog.items_list
 
 
-def test_wordpress_blog_items_list_raises_when_feed_is_not_a_feed():
+def test_wordpress_blog_items_list_raises_when_feed_is_not_a_feed(fake_response):
     """A first page that answers 200 with something other than a feed (e.g. a parked
     domain) is loud too, not an empty blog."""
     blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
     page = b"<!DOCTYPE html><html><head><title>Parked</title></head><body><p>Parked<br></body></html>"
-    with patch("requests.get", return_value=_resp(page)):
+    with patch("requests.get", return_value=fake_response(page)):
         with pytest.raises(InvalidFeedError):
             blog.items_list
 
@@ -1162,12 +1146,13 @@ def test_wordpress_blog_items_list_raises_when_feed_is_not_a_feed():
 # Only the first page failing means the feed itself is broken.
 
 _WP_PARKED = b"<!DOCTYPE html><html><head><title>Parked</title></head><body><p>Parked<br></body></html>"
+# what the failing page does: the arguments of a fake response, or an exception to raise
 _WP_LATER_PAGE_FAILURES = {
-    "403": lambda: _resp(status=403),
-    "410": lambda: _resp(status=410),
-    "500": lambda: _resp(status=500),
-    "503": lambda: _resp(status=503),
-    "not-a-feed": lambda: _resp(_WP_PARKED),
+    "403": {"status": 403},
+    "410": {"status": 410},
+    "500": {"status": 500},
+    "503": {"status": 503},
+    "not-a-feed": {"content": _WP_PARKED},
     "timeout": requests.exceptions.ReadTimeout("read timed out"),
     "connection-error": requests.exceptions.ConnectionError("connection reset"),
 }
@@ -1180,7 +1165,7 @@ def _wp_getter(pages):
         page = pages[int(url.rsplit("paged=", 1)[1])]
         if isinstance(page, Exception):
             raise page
-        return page() if callable(page) and not isinstance(page, Mock) else page
+        return page
 
     return getter
 
@@ -1188,13 +1173,13 @@ def _wp_getter(pages):
 @pytest.mark.parametrize("failure", _WP_LATER_PAGE_FAILURES.values(), ids=_WP_LATER_PAGE_FAILURES)
 @patch("align_data.common.retry.time.sleep")
 def test_wordpress_blog_items_list_keeps_earlier_pages_when_a_later_page_fails(
-    mock_sleep, failure, caplog
+    mock_sleep, failure, caplog, fake_response
 ):
     blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
     pages = {
-        1: _resp(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
-        2: _resp(_wp_feed("Blog - Page 2", "https://www.bla.yudkowsky.net/post-2")),
-        3: failure,
+        1: fake_response(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
+        2: fake_response(_wp_feed("Blog - Page 2", "https://www.bla.yudkowsky.net/post-2")),
+        3: failure if isinstance(failure, Exception) else fake_response(**failure),
     }
     with caplog.at_level(logging.INFO), patch("requests.get", _wp_getter(pages)):
         assert blog.items_list == [
@@ -1213,18 +1198,23 @@ def test_wordpress_blog_items_list_keeps_earlier_pages_when_a_later_page_fails(
 
 @pytest.mark.parametrize("failure", _WP_LATER_PAGE_FAILURES.values(), ids=_WP_LATER_PAGE_FAILURES)
 @patch("align_data.common.retry.time.sleep")
-def test_wordpress_blog_items_list_raises_when_the_first_page_fails(mock_sleep, failure):
+def test_wordpress_blog_items_list_raises_when_the_first_page_fails(
+    mock_sleep, failure, fake_response
+):
     blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
-    with patch("requests.get", _wp_getter({1: failure})):
+    page = failure if isinstance(failure, Exception) else fake_response(**failure)
+    with patch("requests.get", _wp_getter({1: page})):
         with pytest.raises((requests.exceptions.RequestException, InvalidFeedError)):
             blog.items_list
 
 
-def test_wordpress_blog_items_list_404_past_last_page_is_not_logged_as_an_error(caplog):
+def test_wordpress_blog_items_list_404_past_last_page_is_not_logged_as_an_error(
+    caplog, fake_response
+):
     blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
     pages = {
-        1: _resp(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
-        2: _resp(status=404),
+        1: fake_response(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
+        2: fake_response(status=404),
     }
     with caplog.at_level(logging.INFO), patch("requests.get", _wp_getter(pages)):
         assert blog.items_list == ["https://www.bla.yudkowsky.net/post-1"]
@@ -1401,18 +1391,18 @@ def test_blogs_run_stops_for_an_error_that_is_not_a_network_failure():
 
 
 @patch("align_data.common.retry.time.sleep")
-def test_blogs_run_fetches_the_blogs_after_a_dead_feed(mock_sleep):
+def test_blogs_run_fetches_the_blogs_after_a_dead_feed(mock_sleep, fake_response):
     """The real failure this is for: a dead feed in the middle of the blogs list. The
     blogs after it are still fetched, and the run fails at the end naming the dead one."""
     feed = _wp_feed("Alive", "https://alive.bla/post")
 
     def get(url, **kwargs):
         if "dead.bla" in url:
-            return _resp(b"Not found", status=404)
+            return fake_response(b"Not found", status=404)
         if "gone.bla" in url:
             raise requests.exceptions.ConnectionError("Name or service not known")
         if url == "https://alive.bla/rss.xml":
-            return _resp(feed)
+            return fake_response(feed)
         raise AssertionError(f"unexpected fetch of {url}")
 
     blogs = MultiDataset(
@@ -1441,18 +1431,18 @@ def test_blogs_run_fetches_the_blogs_after_a_dead_feed(mock_sleep):
 
 
 @patch("align_data.common.retry.time.sleep")
-def test_blogs_run_reports_failing_sources_to_the_report_file(mock_sleep, tmp_path):
+def test_blogs_run_reports_failing_sources_to_the_report_file(mock_sleep, tmp_path, fake_response):
     """What the scheduled job does: a dead feed, a blog whose later page fails and a post
     that cannot be fetched all end up in the report, and the run itself passes."""
     index = '<article><a href="/a0">0</a></article><article><a href="/a1">1</a></article>'
 
     def get(url, **kwargs):
         if "dead.bla" in url:
-            return _resp(b"Not found", status=404)
+            return fake_response(b"Not found", status=404)
         if url == "https://paged.bla/feed?paged=1":
-            return _resp(_wp_feed("Paged", "https://paged.bla/post-1"))
+            return fake_response(_wp_feed("Paged", "https://paged.bla/post-1"))
         if url == "https://paged.bla/feed?paged=2":
-            return _resp(status=503)
+            return fake_response(status=503)
         if url == "https://html.bla":
             return Mock(content=index)
         if url == "https://html.bla/a0":

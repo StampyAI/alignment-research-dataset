@@ -4,7 +4,6 @@ from unittest.mock import patch, Mock
 import feedparser
 import pytest
 import requests
-from requests.structures import CaseInsensitiveDict
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
 
@@ -293,7 +292,7 @@ def test_rss_datasetfetch_contents_no_contents():
         }
 
 
-def test_rss_dataset_items_list():
+def test_rss_dataset_items_list(fake_response):
     dataset = RSSDataset(name="bla", url="http://example.org")
     contents = {
         "entries": [
@@ -305,7 +304,7 @@ def test_rss_dataset_items_list():
         ]
     }
 
-    with patch("requests.get", return_value=_resp()), patch(
+    with patch("requests.get", return_value=fake_response()), patch(
         "feedparser.parse", return_value=contents
     ):
         assert dataset.items_list == [f"http://example.org/article-{i}" for i in range(5)]
@@ -339,26 +338,11 @@ SAMPLE_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
 SAMPLE_FEED_LINKS = ["http://feed.invalid/article-0", "http://feed.invalid/article-1"]
 
 
-def _resp(content=b"", status=200, url="http://feed.invalid/rss.xml", content_type=None):
-    """A fake `requests.Response` whose `raise_for_status` raises on 4xx/5xx like the real one.
-
-    `url` is the final URL after redirects, as on a real response; `content_type` is the
-    Content-Type header, left out of the headers when None.
-    """
-    headers = CaseInsensitiveDict({"Content-Type": content_type} if content_type else {})
-    resp = Mock(content=content, status_code=status, url=url, headers=headers)
-    if status >= 400:
-        resp.raise_for_status.side_effect = requests.exceptions.HTTPError(
-            f"{status} error", response=resp
-        )
-    return resp
-
-
-def test_rss_dataset_items_list_fetches_feed_with_timeout():
+def test_rss_dataset_items_list_fetches_feed_with_timeout(fake_response):
     """The feed is fetched via requests with a timeout and the body handed to feedparser,
     rather than feedparser fetching the URL itself (urllib, no timeout -- can hang forever)."""
     dataset = RSSDataset(name="bla", url="http://feed.invalid")
-    with patch("requests.get", return_value=_resp(SAMPLE_FEED)) as mock_get:
+    with patch("requests.get", return_value=fake_response(SAMPLE_FEED)) as mock_get:
         assert dataset.items_list == SAMPLE_FEED_LINKS
 
     mock_get.assert_called_once()
@@ -367,17 +351,17 @@ def test_rss_dataset_items_list_fetches_feed_with_timeout():
 
 
 @patch("align_data.common.retry.time.sleep")
-def test_rss_dataset_items_list_raises_on_http_error(mock_sleep):
+def test_rss_dataset_items_list_raises_on_http_error(mock_sleep, fake_response):
     """A 404 feed is loud rather than silently empty, and is not retried (it won't self-resolve)."""
     dataset = RSSDataset(name="bla", url="http://feed.invalid")
-    with patch("requests.get", return_value=_resp(status=404)) as mock_get:
+    with patch("requests.get", return_value=fake_response(status=404)) as mock_get:
         with pytest.raises(requests.exceptions.HTTPError):
             dataset.items_list
     assert mock_get.call_count == 1
 
 
 @patch("align_data.common.retry.time.sleep")
-def test_rss_dataset_items_list_retries_transient_errors(mock_sleep):
+def test_rss_dataset_items_list_retries_transient_errors(mock_sleep, fake_response):
     """Connection resets and read timeouts are retried, per the CLAUDE.md retry policy."""
     dataset = RSSDataset(name="bla", url="http://feed.invalid")
     with patch(
@@ -385,7 +369,7 @@ def test_rss_dataset_items_list_retries_transient_errors(mock_sleep):
         side_effect=[
             requests.exceptions.ConnectionError("connection reset"),
             requests.exceptions.ReadTimeout("read timed out"),
-            _resp(SAMPLE_FEED),
+            fake_response(SAMPLE_FEED),
         ],
     ) as mock_get:
         assert dataset.items_list == SAMPLE_FEED_LINKS
@@ -464,36 +448,36 @@ MALFORMED_EMPTY_FEED = EMPTY_RSS_FEED.replace(b"Example feed", b"Example & feed"
     ids=("parking-page", "empty-body", "plain-text", "json", "xhtml", "malformed-empty-feed"),
 )
 @patch("align_data.common.retry.time.sleep")
-def test_rss_dataset_items_list_raises_when_response_is_not_a_feed(mock_sleep, body):
+def test_rss_dataset_items_list_raises_when_response_is_not_a_feed(mock_sleep, body, fake_response):
     """A 200 that is not a usable feed is loud rather than an empty blog, and is not retried."""
     dataset = RSSDataset(name="bla", url="http://feed.invalid")
-    with patch("requests.get", return_value=_resp(body)) as mock_get:
+    with patch("requests.get", return_value=fake_response(body)) as mock_get:
         with pytest.raises(InvalidFeedError, match="http://feed.invalid/rss.xml"):
             dataset.items_list
     assert mock_get.call_count == 1
 
 
 @pytest.mark.parametrize("body", (EMPTY_RSS_FEED, EMPTY_ATOM_FEED), ids=("rss", "atom"))
-def test_rss_dataset_items_list_accepts_valid_feed_without_posts(body):
+def test_rss_dataset_items_list_accepts_valid_feed_without_posts(body, fake_response):
     """A real feed with no posts (e.g. a brand new blog) is not an error."""
     dataset = RSSDataset(name="bla", url="http://feed.invalid")
-    with patch("requests.get", return_value=_resp(body)):
+    with patch("requests.get", return_value=fake_response(body)):
         assert dataset.items_list == []
 
 
-def test_rss_dataset_items_list_accepts_malformed_feed_with_posts():
+def test_rss_dataset_items_list_accepts_malformed_feed_with_posts(fake_response):
     """`bozo` alone is not an error: many live feeds are slightly malformed but usable."""
     dataset = RSSDataset(name="bla", url="http://feed.invalid")
-    with patch("requests.get", return_value=_resp(TRUNCATED_FEED)):
+    with patch("requests.get", return_value=fake_response(TRUNCATED_FEED)):
         assert dataset.items_list == SAMPLE_FEED_LINKS
 
 
-def test_fetch_feed_identifies_itself_as_feedparser():
+def test_fetch_feed_identifies_itself_as_feedparser(fake_response):
     """Feeds used to be fetched by feedparser itself, under feedparser's User-Agent. Some
     sources answer the default python-requests User-Agent with a 403 instead (checked live
     2026-11-13: aiimpacts.org on every page, intelligence.org and yudkowsky.net past the last
     page), so the fetch keeps identifying itself the way it always has."""
-    with patch("requests.get", return_value=_resp(SAMPLE_FEED)) as mock_get:
+    with patch("requests.get", return_value=fake_response(SAMPLE_FEED)) as mock_get:
         fetch_feed("http://feed.invalid/rss.xml")
     assert mock_get.call_args.kwargs["headers"]["User-Agent"] == feedparser.USER_AGENT
 
@@ -517,8 +501,8 @@ RELATIVE_LINKS_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def test_fetch_feed_resolves_relative_links_against_the_feed_url():
-    with patch("requests.get", return_value=_resp(RELATIVE_LINKS_FEED)):
+def test_fetch_feed_resolves_relative_links_against_the_feed_url(fake_response):
+    with patch("requests.get", return_value=fake_response(RELATIVE_LINKS_FEED)):
         feed = fetch_feed("http://feed.invalid/rss.xml")
     assert [entry["link"] for entry in feed["entries"]] == [
         "http://feed.invalid/posts/article-0",
@@ -526,9 +510,9 @@ def test_fetch_feed_resolves_relative_links_against_the_feed_url():
     ]
 
 
-def test_fetch_feed_resolves_relative_links_against_the_url_after_redirects():
+def test_fetch_feed_resolves_relative_links_against_the_url_after_redirects(fake_response):
     """The base is where the feed was actually served from, not the URL that was asked for."""
-    resp = _resp(RELATIVE_LINKS_FEED, url="https://www.feed.invalid/blog/rss.xml")
+    resp = fake_response(RELATIVE_LINKS_FEED, url="https://www.feed.invalid/blog/rss.xml")
     with patch("requests.get", return_value=resp):
         feed = fetch_feed("http://feed.invalid/rss.xml")
     assert [entry["link"] for entry in feed["entries"]] == [
@@ -537,10 +521,10 @@ def test_fetch_feed_resolves_relative_links_against_the_url_after_redirects():
     ]
 
 
-def test_rss_dataset_items_list_has_absolute_urls_for_relative_links():
+def test_rss_dataset_items_list_has_absolute_urls_for_relative_links(fake_response):
     """These are the URLs `fetch_contents` requests, so a relative one fails the blog."""
     dataset = RSSDataset(name="bla", url="http://feed.invalid")
-    with patch("requests.get", return_value=_resp(RELATIVE_LINKS_FEED)):
+    with patch("requests.get", return_value=fake_response(RELATIVE_LINKS_FEED)):
         assert dataset.items_list == [
             "http://feed.invalid/posts/article-0",
             "http://feed.invalid/article-1",
@@ -560,8 +544,8 @@ def _feed_titled(title: str, encoding: str) -> bytes:
     "title, encoding",
     (("Привет", "windows-1251"), ("Łódź", "iso-8859-2"), ("日本語", "shift_jis")),
 )
-def test_fetch_feed_uses_the_charset_from_the_content_type_header(title, encoding):
-    resp = _resp(
+def test_fetch_feed_uses_the_charset_from_the_content_type_header(title, encoding, fake_response):
+    resp = fake_response(
         _feed_titled(title, encoding), content_type=f"application/rss+xml; charset={encoding}"
     )
     with patch("requests.get", return_value=resp):
@@ -580,16 +564,18 @@ def test_fetch_feed_uses_the_charset_from_the_content_type_header(title, encodin
     (None, "text/html; charset=UTF-8", "text/plain", "application/octet-stream", "text/xml"),
 )
 @pytest.mark.parametrize("body", (EMPTY_RSS_FEED, EMPTY_ATOM_FEED), ids=("rss", "atom"))
-def test_fetch_feed_accepts_valid_feed_without_posts_whatever_the_content_type(body, content_type):
-    with patch("requests.get", return_value=_resp(body, content_type=content_type)):
+def test_fetch_feed_accepts_valid_feed_without_posts_whatever_the_content_type(
+    body, content_type, fake_response
+):
+    with patch("requests.get", return_value=fake_response(body, content_type=content_type)):
         assert fetch_feed("http://feed.invalid/rss.xml")["entries"] == []
 
 
-def test_fetch_feed_accepts_feed_without_posts_when_the_charset_is_overridden():
+def test_fetch_feed_accepts_feed_without_posts_when_the_charset_is_overridden(fake_response):
     """text/xml without a charset means us-ascii by the RFC; feedparser falls back to the
     real encoding and flags the override, which is not a broken feed."""
     body = EMPTY_RSS_FEED.replace(b"Example feed", "Café".encode("utf-8"))
-    with patch("requests.get", return_value=_resp(body, content_type="text/xml")):
+    with patch("requests.get", return_value=fake_response(body, content_type="text/xml")):
         feed = fetch_feed("http://feed.invalid/rss.xml")
     assert feed["entries"] == []
     assert feed["feed"]["title"] == "Café"
@@ -597,9 +583,11 @@ def test_fetch_feed_accepts_feed_without_posts_when_the_charset_is_overridden():
 
 @pytest.mark.parametrize("content_type", (None, "text/html; charset=UTF-8", "application/rss+xml"))
 @patch("align_data.common.retry.time.sleep")
-def test_fetch_feed_still_rejects_non_feeds_whatever_the_content_type(mock_sleep, content_type):
+def test_fetch_feed_still_rejects_non_feeds_whatever_the_content_type(
+    mock_sleep, content_type, fake_response
+):
     for body in (PARKING_PAGE, b"", MALFORMED_EMPTY_FEED):
-        with patch("requests.get", return_value=_resp(body, content_type=content_type)):
+        with patch("requests.get", return_value=fake_response(body, content_type=content_type)):
             with pytest.raises(InvalidFeedError):
                 fetch_feed("http://feed.invalid/rss.xml")
 

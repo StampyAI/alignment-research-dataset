@@ -8,7 +8,7 @@ import html
 
 from align_data.common.alignment_dataset import AlignmentDataset
 from align_data.common.retry import with_retry
-from align_data.settings import CODA_TOKEN, CODA_DOC_ID, ON_SITE_TABLE
+from align_data.settings import CODA_TOKEN, CODA_DOC_ID, ON_SITE_TABLE, REQUEST_TIMEOUT
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ def _coda_get(url):
     get_rows materializes the whole list before any DB write, so a failure here aborts
     cleanly with no partial write rather than half-updating the table.
     """
-    response = requests.get(url, headers=headers, timeout=30)
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
 
     if response.status_code != 200:
         logger.error(f"Request to {url} failed with status {response.status_code}")
