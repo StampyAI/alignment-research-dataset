@@ -24,6 +24,21 @@ class InvalidFeedError(Exception):
     """The feed URL answered, but not with a usable feed."""
 
 
+def _parse_error(feed: feedparser.FeedParserDict) -> Exception | None:
+    """The reason feedparser could not parse the feed properly, if there is one.
+
+    `bozo` is also set for two things that are not parse errors: a Content-Type that
+    is missing or not an XML one (many servers send feeds as text/html), and a
+    declared charset that turned out wrong and was replaced by the one that worked.
+    """
+    if not feed.get("bozo"):
+        return None
+    error = feed.get("bozo_exception")
+    if isinstance(error, (feedparser.NonXMLContentType, feedparser.CharacterEncodingOverride)):
+        return None
+    return error or Exception("malformed feed")
+
+
 @with_retry(exceptions=(requests.exceptions.Timeout, requests.exceptions.ConnectionError))
 def fetch_feed(url: str) -> feedparser.FeedParserDict:
     """Fetch and parse the RSS/Atom feed at `url`.
@@ -44,13 +59,19 @@ def fetch_feed(url: str) -> feedparser.FeedParserDict:
         headers={"User-Agent": feedparser.USER_AGENT},
     )
     resp.raise_for_status()
-    feed = feedparser.parse(resp.content)
+    # feedparser no longer fetches the feed, so tell it what it would have known: where
+    # the feed was served from (the base for relative links) and its Content-Type (which
+    # may be the only place the charset is declared).
+    response_headers = {"content-location": resp.url}
+    if content_type := resp.headers.get("content-type"):
+        response_headers["content-type"] = content_type
+    feed = feedparser.parse(resp.content, response_headers=response_headers)
     # A parked domain or an error page can answer 200. feedparser doesn't raise on
     # those: it returns no entries, with `bozo` set or no feed format recognised.
     # A real feed with no posts (recognised format, no parse error) is fine, and so
     # is a malformed feed that still yields entries.
-    if not feed.get("entries") and (feed.get("bozo") or not feed.get("version")):
-        reason = feed.get("bozo_exception") or "not an RSS or Atom document"
+    if not feed.get("entries") and (_parse_error(feed) or not feed.get("version")):
+        reason = _parse_error(feed) or "not an RSS or Atom document"
         raise InvalidFeedError(f"{url} did not return a usable feed: {reason}")
     return feed
 

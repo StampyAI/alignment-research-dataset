@@ -3,6 +3,7 @@ from unittest.mock import patch, Mock
 import feedparser
 import pytest
 import requests
+from requests.structures import CaseInsensitiveDict
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
 
@@ -337,9 +338,14 @@ SAMPLE_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
 SAMPLE_FEED_LINKS = ["http://feed.invalid/article-0", "http://feed.invalid/article-1"]
 
 
-def _resp(content=b"", status=200):
-    """A fake `requests.Response` whose `raise_for_status` raises on 4xx/5xx like the real one."""
-    resp = Mock(content=content, status_code=status)
+def _resp(content=b"", status=200, url="http://feed.invalid/rss.xml", content_type=None):
+    """A fake `requests.Response` whose `raise_for_status` raises on 4xx/5xx like the real one.
+
+    `url` is the final URL after redirects, as on a real response; `content_type` is the
+    Content-Type header, left out of the headers when None.
+    """
+    headers = CaseInsensitiveDict({"Content-Type": content_type} if content_type else {})
+    resp = Mock(content=content, status_code=status, url=url, headers=headers)
     if status >= 400:
         resp.raise_for_status.side_effect = requests.exceptions.HTTPError(
             f"{status} error", response=resp
@@ -489,3 +495,109 @@ def test_fetch_feed_identifies_itself_as_feedparser():
     with patch("requests.get", return_value=_resp(SAMPLE_FEED)) as mock_get:
         fetch_feed("http://feed.invalid/rss.xml")
     assert mock_get.call_args.kwargs["headers"]["User-Agent"] == feedparser.USER_AGENT
+
+
+# --- The feed's own URL and Content-Type reach feedparser (review of #263) -----
+#
+# When feedparser fetched the feed itself it knew the feed's URL and its HTTP
+# headers. Handed only the body, it cannot resolve relative links (which then fail
+# as article URLs) and it has to guess a charset that is only declared in the
+# Content-Type header.
+
+RELATIVE_LINKS_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Example feed</title>
+    <link>/</link>
+    <item><title>Article no 0</title><link>/posts/article-0</link></item>
+    <item><title>Article no 1</title><link>article-1</link></item>
+  </channel>
+</rss>
+"""
+
+
+def test_fetch_feed_resolves_relative_links_against_the_feed_url():
+    with patch("requests.get", return_value=_resp(RELATIVE_LINKS_FEED)):
+        feed = fetch_feed("http://feed.invalid/rss.xml")
+    assert [entry["link"] for entry in feed["entries"]] == [
+        "http://feed.invalid/posts/article-0",
+        "http://feed.invalid/article-1",
+    ]
+
+
+def test_fetch_feed_resolves_relative_links_against_the_url_after_redirects():
+    """The base is where the feed was actually served from, not the URL that was asked for."""
+    resp = _resp(RELATIVE_LINKS_FEED, url="https://www.feed.invalid/blog/rss.xml")
+    with patch("requests.get", return_value=resp):
+        feed = fetch_feed("http://feed.invalid/rss.xml")
+    assert [entry["link"] for entry in feed["entries"]] == [
+        "https://www.feed.invalid/posts/article-0",
+        "https://www.feed.invalid/blog/article-1",
+    ]
+
+
+def test_rss_dataset_items_list_has_absolute_urls_for_relative_links():
+    """These are the URLs `fetch_contents` requests, so a relative one fails the blog."""
+    dataset = RSSDataset(name="bla", url="http://feed.invalid")
+    with patch("requests.get", return_value=_resp(RELATIVE_LINKS_FEED)):
+        assert dataset.items_list == [
+            "http://feed.invalid/posts/article-0",
+            "http://feed.invalid/article-1",
+        ]
+
+
+def _feed_titled(title: str, encoding: str) -> bytes:
+    """A one-post feed in `encoding` that does not declare its encoding in the XML."""
+    return (
+        '<?xml version="1.0"?><rss version="2.0"><channel><title>Example feed</title>'
+        f"<item><title>{title}</title><link>http://feed.invalid/a</link></item>"
+        "</channel></rss>"
+    ).encode(encoding)
+
+
+@pytest.mark.parametrize(
+    "title, encoding",
+    (("Привет", "windows-1251"), ("Łódź", "iso-8859-2"), ("日本語", "shift_jis")),
+)
+def test_fetch_feed_uses_the_charset_from_the_content_type_header(title, encoding):
+    resp = _resp(
+        _feed_titled(title, encoding), content_type=f"application/rss+xml; charset={encoding}"
+    )
+    with patch("requests.get", return_value=resp):
+        feed = fetch_feed("http://feed.invalid/rss.xml")
+    assert feed["entries"][0]["title"] == title
+
+
+# Once feedparser is given response headers it also sets `bozo` for a Content-Type
+# that is missing or not an XML one, and for a charset it had to override, even
+# though it parsed the feed fine. Plenty of servers label feeds text/html, so those
+# two must not turn a real feed with no posts into an InvalidFeedError.
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    (None, "text/html; charset=UTF-8", "text/plain", "application/octet-stream", "text/xml"),
+)
+@pytest.mark.parametrize("body", (EMPTY_RSS_FEED, EMPTY_ATOM_FEED), ids=("rss", "atom"))
+def test_fetch_feed_accepts_valid_feed_without_posts_whatever_the_content_type(body, content_type):
+    with patch("requests.get", return_value=_resp(body, content_type=content_type)):
+        assert fetch_feed("http://feed.invalid/rss.xml")["entries"] == []
+
+
+def test_fetch_feed_accepts_feed_without_posts_when_the_charset_is_overridden():
+    """text/xml without a charset means us-ascii by the RFC; feedparser falls back to the
+    real encoding and flags the override, which is not a broken feed."""
+    body = EMPTY_RSS_FEED.replace(b"Example feed", "Café".encode("utf-8"))
+    with patch("requests.get", return_value=_resp(body, content_type="text/xml")):
+        feed = fetch_feed("http://feed.invalid/rss.xml")
+    assert feed["entries"] == []
+    assert feed["feed"]["title"] == "Café"
+
+
+@pytest.mark.parametrize("content_type", (None, "text/html; charset=UTF-8", "application/rss+xml"))
+@patch("align_data.common.retry.time.sleep")
+def test_fetch_feed_still_rejects_non_feeds_whatever_the_content_type(mock_sleep, content_type):
+    for body in (PARKING_PAGE, b"", MALFORMED_EMPTY_FEED):
+        with patch("requests.get", return_value=_resp(body, content_type=content_type)):
+            with pytest.raises(InvalidFeedError):
+                fetch_feed("http://feed.invalid/rss.xml")
