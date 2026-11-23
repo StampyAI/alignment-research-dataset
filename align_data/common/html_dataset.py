@@ -40,6 +40,16 @@ def _parse_error(feed: feedparser.FeedParserDict) -> Exception | None:
 
 
 @with_retry(exceptions=(requests.exceptions.Timeout, requests.exceptions.ConnectionError))
+def fetch_page(url: str, **kwargs) -> requests.Response:
+    """GET `url` with the standard timeout, retrying transient network errors.
+
+    The one place the blog fetchers go through for a page, an index or a feed, so
+    that none of them can hang forever and a blip does not cost a post or a blog.
+    The status is not checked: what a 404 means is for the caller to say.
+    """
+    return requests.get(url, allow_redirects=True, timeout=REQUEST_TIMEOUT, **kwargs)
+
+
 def fetch_feed(url: str) -> feedparser.FeedParserDict:
     """Fetch and parse the RSS/Atom feed at `url`.
 
@@ -52,12 +62,7 @@ def fetch_feed(url: str) -> feedparser.FeedParserDict:
     """
     # Keep the User-Agent feedparser itself would send: some sources answer the
     # python-requests default with a 403.
-    resp = requests.get(
-        url,
-        allow_redirects=True,
-        timeout=REQUEST_TIMEOUT,
-        headers={"User-Agent": feedparser.USER_AGENT},
-    )
+    resp = fetch_page(url, headers={"User-Agent": feedparser.USER_AGENT})
     resp.raise_for_status()
     # feedparser no longer fetches the feed, so tell it what it would have known: where
     # the feed was served from (the base for relative links) and its Content-Type (which
@@ -93,6 +98,9 @@ class HTMLDataset(AlignmentDataset):
     source_type = "blog"
     ignored_selectors = []
 
+    # One post that cannot be fetched says nothing about the other posts of the blog.
+    skipped_item_errors = (requests.exceptions.RequestException,)
+
     def extract_authors(self, article):
         return self.authors
 
@@ -104,7 +112,7 @@ class HTMLDataset(AlignmentDataset):
     @property
     def items_list(self) -> ResultSet[Tag]:
         logger.info(f"Fetching entries from {self.url}")
-        response = requests.get(self.url, allow_redirects=True, timeout=REQUEST_TIMEOUT)
+        response = fetch_page(self.url)
         soup = BeautifulSoup(response.content, "html.parser")
         articles = soup.select(self.item_selector)
         logger.info(f"Found {len(articles)} articles")
@@ -140,7 +148,7 @@ class HTMLDataset(AlignmentDataset):
 
     def fetch_contents(self, url: str):
         logger.info(f"Fetching {url}")
-        resp = requests.get(url, allow_redirects=True, timeout=REQUEST_TIMEOUT)
+        resp = fetch_page(url)
         return BeautifulSoup(resp.content, "html.parser")
 
     def _get_title(self, contents):
@@ -214,7 +222,7 @@ class RSSDataset(HTMLDataset):
             return item
 
         logger.info("Fetching {}".format(url))
-        resp = requests.get(url, allow_redirects=True, timeout=REQUEST_TIMEOUT)
+        resp = fetch_page(url)
         soup = BeautifulSoup(resp.content, "html.parser")
         return dict(
             self.items[url],

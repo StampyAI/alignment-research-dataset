@@ -1,3 +1,4 @@
+import logging
 from unittest.mock import patch, Mock
 
 import feedparser
@@ -601,3 +602,127 @@ def test_fetch_feed_still_rejects_non_feeds_whatever_the_content_type(mock_sleep
         with patch("requests.get", return_value=_resp(body, content_type=content_type)):
             with pytest.raises(InvalidFeedError):
                 fetch_feed("http://feed.invalid/rss.xml")
+
+
+# --- Per-article fetches: retried, and one failure costs one article (review of #263) ---
+#
+# With a timeout on every fetch, one slow post page raised out of the fetch loop and
+# dropped every later post of that blog. Transient errors are retried like feed
+# fetches are; if an article still fails only that article is skipped (it is not
+# stored, so the next run tries it again). A few failures in a row mean the site
+# itself is in trouble, and the blog is given up on rather than waited out post by post.
+
+_TRANSIENT = (
+    requests.exceptions.ConnectionError("connection reset"),
+    requests.exceptions.ReadTimeout("read timed out"),
+)
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_html_dataset_items_list_retries_transient_errors(mock_sleep, html_dataset):
+    index = Mock(content="<article>article 1</article>")
+    with patch("requests.get", side_effect=[*_TRANSIENT, index]) as mock_get:
+        assert [i.text for i in html_dataset.items_list] == ["article 1"]
+    assert mock_get.call_count == 3
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_html_dataset_fetch_contents_retries_transient_errors(mock_sleep, html_dataset):
+    with patch("requests.get", side_effect=[*_TRANSIENT, Mock(content=SAMPLE_HTML)]) as mock_get:
+        contents = html_dataset.fetch_contents("http://example.com/article")
+    assert contents == BeautifulSoup(SAMPLE_HTML, "html.parser")
+    assert mock_get.call_count == 3
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_rss_dataset_fetch_contents_retries_transient_errors(mock_sleep):
+    dataset = RSSDataset(name="bla", url="http://feed.invalid")
+    dataset.items = {"http://bla.bla": {"title": "a post"}}
+    with patch("requests.get", side_effect=[*_TRANSIENT, Mock(content=SAMPLE_HTML)]) as mock_get:
+        contents = dataset.fetch_contents("http://bla.bla")
+    assert contents["soup"] == BeautifulSoup(SAMPLE_HTML, "html.parser")
+    assert mock_get.call_count == 3
+
+
+def _site(failing=(), error=None, n=5):
+    """A fake `requests.get` for a blog at http://example.com with `n` articles, a0..a{n-1}.
+
+    Fetching an article in `failing` raises `error`. Returns the getter and the list of
+    URLs it was asked for."""
+    error = error or requests.exceptions.ReadTimeout("read timed out")
+    index = "".join(f'<article><a href="/a{i}">article {i}</a></article>' for i in range(n))
+    requested = []
+
+    def getter(url, *args, **kwargs):
+        requested.append(url)
+        if url == "http://example.com":
+            return Mock(content=index)
+        if url.rsplit("/", 1)[1] in failing:
+            raise error
+        return Mock(content=SAMPLE_HTML)
+
+    return getter, requested
+
+
+def _fetched_urls(dataset, into):
+    with patch.object(dataset, "_load_outputted_items", return_value=set()):
+        for entry in dataset.fetch_entries():
+            into.append(entry.url)
+    return into
+
+
+@pytest.mark.parametrize(
+    "error, attempts",
+    (
+        (requests.exceptions.ReadTimeout("read timed out"), 3),
+        (requests.exceptions.ConnectionError("connection reset"), 3),
+        # not transient, so not retried, but still the failure of one article only
+        (requests.exceptions.TooManyRedirects("exceeded 30 redirects"), 1),
+    ),
+    ids=("timeout", "connection-error", "too-many-redirects"),
+)
+@patch("align_data.common.retry.time.sleep")
+def test_html_dataset_fetch_entries_skips_only_the_article_that_fails(
+    mock_sleep, html_dataset, caplog, error, attempts
+):
+    getter, requested = _site(failing={"a1"}, error=error)
+    with patch("requests.get", getter):
+        fetched = _fetched_urls(html_dataset, [])
+
+    assert fetched == [f"http://example.com/a{i}" for i in (0, 2, 3, 4)]
+    assert requested.count("http://example.com/a1") == attempts
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "http://example.com/a1" in errors[0] and "bla" in errors[0]
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_html_dataset_fetch_entries_gives_up_after_three_failures_in_a_row(
+    mock_sleep, html_dataset
+):
+    getter, requested = _site(failing={"a1", "a2", "a3"}, n=6)
+    fetched = []
+    with patch("requests.get", getter):
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            _fetched_urls(html_dataset, fetched)
+
+    # what was fetched before the trouble is kept, and nothing after it is attempted
+    assert fetched == ["http://example.com/a0"]
+    assert "http://example.com/a4" not in requested
+    assert "http://example.com/a5" not in requested
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_html_dataset_fetch_entries_only_counts_failures_in_a_row(mock_sleep, html_dataset):
+    getter, _ = _site(failing={"a0", "a1", "a3", "a4", "a6"}, n=8)
+    with patch("requests.get", getter):
+        fetched = _fetched_urls(html_dataset, [])
+    assert fetched == [f"http://example.com/a{i}" for i in (2, 5, 7)]
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_html_dataset_fetch_entries_starts_counting_afresh_each_run(mock_sleep, html_dataset):
+    getter, _ = _site(failing={"a3", "a4"})
+    with patch("requests.get", getter):
+        assert len(_fetched_urls(html_dataset, [])) == 3
+        assert len(_fetched_urls(html_dataset, [])) == 3

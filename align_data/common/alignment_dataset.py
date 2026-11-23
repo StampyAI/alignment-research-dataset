@@ -56,6 +56,15 @@ class AlignmentDataset:
     batch_size = 20
     """The number of items to collect before flushing to the database."""
 
+    skipped_item_errors = ()
+    """The exceptions for which `fetch_entries` skips the item that raised and carries on with
+    the next one, instead of stopping. None by default: an error stops the fetch."""
+
+    max_item_failures_in_a_row = 3
+    """How many items in a row may be skipped that way before the fetch is stopped after all,
+    by re-raising the last error. A run of failures means the whole source is in trouble, and
+    each one can take a full set of retries and timeouts."""
+
     def __post_init__(self):
         self.data_path = self.data_path.resolve()
 
@@ -223,8 +232,23 @@ class AlignmentDataset:
 
     def fetch_entries(self) -> Generator[Article, None, None]:
         """Get all entries to be written to the file."""
+        failures_in_a_row = 0
         for item in tqdm(self.unprocessed_items(), desc=f"Processing {self.name}"):
-            entry = self.process_entry(item)
+            try:
+                entry = self.process_entry(item)
+            except self.skipped_item_errors as e:
+                # The item is not stored, so the next run will try it again.
+                failures_in_a_row += 1
+                key = self.get_item_key(item)
+                logger.error(f"{self.name}: could not fetch {key}: {type(e).__name__}: {e}")
+                if failures_in_a_row >= self.max_item_failures_in_a_row:
+                    logger.error(
+                        f"{self.name}: {failures_in_a_row} items failed in a row, giving up"
+                    )
+                    raise
+                continue
+            failures_in_a_row = 0
+
             if not entry:
                 logger.info(f"Skipping {item} because it's not valid")
                 continue

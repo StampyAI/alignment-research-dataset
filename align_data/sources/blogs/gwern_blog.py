@@ -1,10 +1,7 @@
 from dataclasses import dataclass
 import logging
 
-import requests
-
-from align_data.common.html_dataset import HTMLDataset
-from align_data.settings import REQUEST_TIMEOUT
+from align_data.common.html_dataset import HTMLDataset, fetch_page
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +70,7 @@ class GwernBlog(HTMLDataset):
 
     def _get_article(self, url):
         logger.info("Fetching {}".format(url))
-        return requests.get(url, allow_redirects=True, timeout=REQUEST_TIMEOUT)
+        return fetch_page(url)
 
     @staticmethod
     def _get_title(contents):

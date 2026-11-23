@@ -11,7 +11,7 @@ from dateutil.parser import parse
 
 from align_data import settings
 from align_data.common.alignment_dataset import MultiDataset
-from align_data.common.html_dataset import InvalidFeedError, RSSDataset
+from align_data.common.html_dataset import HTMLDataset, InvalidFeedError, RSSDataset
 from align_data.sources.blogs import (
     BLOG_DATASETS,
     BLOG_REGISTRY,
@@ -1240,6 +1240,124 @@ def test_gwern_get_article_passes_timeout():
     with patch("requests.get", return_value="article contents") as mock_get:
         dataset._get_article("http://bla.com")
     assert mock_get.call_args.kwargs["timeout"] == settings.REQUEST_TIMEOUT
+
+
+# --- Per-article and listing fetches are retried (review of #263) --------------
+
+_TRANSIENT = (
+    requests.exceptions.ConnectionError("connection reset"),
+    requests.exceptions.ReadTimeout("read timed out"),
+)
+_GWERN_MARKDOWN = f"""
+    ---
+    title: "The Scaling Hypothesis"
+    created: 2020-05-28
+    ...
+    {SAMPLE_HTML}
+    """
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_gwern_get_article_retries_transient_errors(mock_sleep):
+    dataset = GwernBlog(name="gwern_blog", url="https://www.gwern.net/", authors=["Gwern Branwen"])
+    with patch("requests.get", side_effect=[*_TRANSIENT, "article contents"]) as mock_get:
+        assert dataset._get_article("http://bla.com") == "article contents"
+    assert mock_get.call_count == 3
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_gwern_fetch_entries_skips_only_the_article_that_fails(mock_sleep):
+    dataset = GwernBlog(name="gwern_blog", url="https://www.gwern.net/", authors=["Gwern Branwen"])
+    dataset.COOLDOWN = 0
+
+    def getter(url, *args, **kwargs):
+        if "Clippy" in url:
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return Mock(text=_GWERN_MARKDOWN, status_code=200, headers={})
+
+    with patch("requests.get", getter), patch.object(
+        dataset, "_load_outputted_items", return_value=set()
+    ):
+        fetched = [entry.url for entry in dataset.fetch_entries()]
+
+    assert fetched == [url for url in dataset.items_list if "Clippy" not in url]
+    assert len(fetched) == 6
+
+
+def _deepmind_page(page):
+    html = "".join(
+        f'<div class="w-dyn-item"><div class="c_card_list__item__blog">{i}</div></div>'
+        for i in range(page * 10 - 10, page * 10)
+    )
+    return Mock(content=f"<div>{html}</div>")
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_deepmind_technical_items_list_retries_transient_errors(mock_sleep):
+    dataset = DeepMindTechnicalBlog(name="bla", url="http://bla.com")
+    responses = [*_TRANSIENT, _deepmind_page(1), Mock(content="")]
+    with patch("requests.get", side_effect=responses) as mock_get:
+        assert len(dataset.items_list) == 10
+    assert mock_get.call_count == 4
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_deepmind_technical_items_list_keeps_earlier_pages_when_a_later_page_fails(
+    mock_sleep, caplog
+):
+    dataset = DeepMindTechnicalBlog(name="bla", url="http://bla.com")
+
+    def getter(url, *args, **kwargs):
+        page = kwargs["params"]["73df3071_page"]
+        if page == 3:
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return _deepmind_page(page)
+
+    with patch("requests.get", getter):
+        assert len(dataset.items_list) == 20
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "bla" in errors[0] and "page 3" in errors[0]
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_deepmind_technical_items_list_raises_when_the_first_page_fails(mock_sleep):
+    dataset = DeepMindTechnicalBlog(name="bla", url="http://bla.com")
+    with patch("requests.get", side_effect=requests.exceptions.ReadTimeout("read timed out")):
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            dataset.items_list
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_blogs_run_fetches_the_blogs_after_one_whose_articles_keep_failing(mock_sleep):
+    """A blog given up on after failures in a row is reported like a dead feed, and the
+    blogs after it are still fetched."""
+    index = "".join(f'<article><a href="/a{i}">article {i}</a></article>' for i in range(5))
+
+    def get(url, **kwargs):
+        if url in ("https://stalled.bla", "https://alive.bla"):
+            return Mock(content=index)
+        if "stalled.bla" in url:
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return Mock(content=f"<article><h1>A post</h1>{SAMPLE_HTML}</article>")
+
+    blogs = MultiDataset(
+        name="blogs",
+        datasets=[
+            HTMLDataset(name="stalled", url="https://stalled.bla"),
+            HTMLDataset(name="alive", url="https://alive.bla"),
+        ],
+        continue_on_error=True,
+    )
+    with patch("requests.get", side_effect=get), patch.object(
+        HTMLDataset, "_load_outputted_items", return_value=set()
+    ):
+        fetched = [article.url for article in blogs.fetch_entries()]
+
+    assert fetched == [f"https://alive.bla/a{i}" for i in range(5)]
+    with pytest.raises(RuntimeError, match="stalled: ReadTimeout"):
+        blogs.finish()
 
 
 # --- One dead blog must not stop the other blogs (#254) ------------------------

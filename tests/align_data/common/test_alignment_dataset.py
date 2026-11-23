@@ -447,3 +447,16 @@ def test_multidataset_does_not_swallow_an_interrupted_run():
     with patch.object(_GroupedDataset, "process_entry", side_effect=KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             list(group.fetch_entries())
+
+
+def test_fetch_entries_does_not_skip_failing_items_by_default(numbers_dataset):
+    """Skipping an item whose fetch failed is opt-in (the HTML/RSS datasets opt in). Any
+    other dataset still stops at the first error, whatever the error is."""
+    import requests
+
+    def process_entry(item):
+        raise requests.exceptions.ReadTimeout("read timed out")
+
+    with patch.object(numbers_dataset, "process_entry", side_effect=process_entry):
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            list(numbers_dataset.fetch_entries())
