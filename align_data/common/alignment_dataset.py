@@ -25,12 +25,22 @@ from align_data.common.formatters import normalize_url, article_dict
 logger = logging.getLogger(__name__)
 
 
+# GitHub rejects an issue body over 65,536 characters. The report stays well under that,
+# which leaves room for what the workflow adds to it.
+REPORT_MAX_LENGTH = 60_000
+REPORT_MAX_PROBLEMS_PER_SOURCE = 10
+
+
 def failure_report(name: str, failed: List[Tuple[str, str]], partial: List[Tuple[str, str]]) -> str:
     """The Markdown body of the standing issue about the sources `name` could not fetch.
 
     `failed` and `partial` are (source, what went wrong) pairs: the sources that were not
     fetched at all, and the ones that were fetched except for some posts. Empty when both
     are, which is how a clean run is told apart.
+
+    A source gets `REPORT_MAX_PROBLEMS_PER_SOURCE` lines and then a count of the rest, and
+    the whole report is cut to `REPORT_MAX_LENGTH`: a body too long for an issue would be
+    rejected, and the issue would be left with the previous run's content.
     """
     if not failed and not partial:
         return ""
@@ -38,9 +48,16 @@ def failure_report(name: str, failed: List[Tuple[str, str]], partial: List[Tuple
     def section(title, items):
         if not items:
             return []
-        return ["", f"### {title} ({len({source for source, _ in items})})", ""] + [
-            f"- **{source}**: {_inert(problem)}" for source, problem in items
-        ]
+        by_source = {}
+        for source, problem in items:
+            by_source.setdefault(source, []).append(problem)
+        lines = ["", f"### {title} ({len(by_source)})", ""]
+        for source, problems in by_source.items():
+            shown = problems[:REPORT_MAX_PROBLEMS_PER_SOURCE]
+            lines += [f"- **{source}**: {_inert(problem)}" for problem in shown]
+            if len(problems) > len(shown):
+                lines.append(f"- **{source}**: …and {len(problems) - len(shown)} more")
+        return lines
 
     lines = [
         f"The last `{name}` fetch could not get everything. The fetch job rewrites this "
@@ -48,7 +65,30 @@ def failure_report(name: str, failed: List[Tuple[str, str]], partial: List[Tuple
         *section("Sources that could not be fetched", failed),
         *section("Sources fetched only in part", partial),
     ]
-    return "\n".join(lines) + "\n"
+    return "\n".join(_fit(lines, REPORT_MAX_LENGTH)) + "\n"
+
+
+def _fit(lines: List[str], limit: int) -> List[str]:
+    """`lines` if they fit in `limit` characters once joined, otherwise as many whole
+    lines from the start as fit, followed by a count of the list items left out."""
+    if sum(len(line) + 1 for line in lines) <= limit:
+        return lines
+
+    def items(some_lines):
+        return sum(line.startswith("- ") for line in some_lines)
+
+    room = limit - 100  # for the closing line
+    kept, length = [], 0
+    for line in lines:
+        if length + len(line) + 1 > room:
+            break
+        kept.append(line)
+        length += len(line) + 1
+    # don't end on a heading with nothing under it
+    while len(kept) > 1 and not kept[-1].startswith("- "):
+        kept.pop()
+    left_out = items(lines) - items(kept)
+    return kept + ["", f"…and {left_out} more lines left out to fit in an issue."]
 
 
 def _inert(text: str, limit: int = 500) -> str:

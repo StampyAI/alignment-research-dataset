@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from align_data.db.models import Article
 import jsonlines
@@ -682,3 +684,65 @@ def test_failure_report_keeps_error_text_inert():
 
 def test_failure_report_is_empty_when_nothing_failed():
     assert failure_report("blogs", failed=[], partial=[]) == ""
+
+
+# GitHub rejects an issue body over 65,536 characters, which would fail the report step
+# and leave the issue with the previous run's content (second review of #263).
+
+
+def _problem_lines(text, source):
+    return [line for line in text.splitlines() if line.startswith(f"- **{source}**")]
+
+
+def test_failure_report_lists_at_most_ten_problems_per_source():
+    partial = [("flaky", f"could not fetch post-{i}") for i in range(150)]
+    partial.append(("other", "could not fetch post-x"))
+    text = failure_report("blogs", failed=[], partial=partial)
+
+    lines = _problem_lines(text, "flaky")
+    assert lines[:10] == [f"- **flaky**: `could not fetch post-{i}`" for i in range(10)]
+    assert lines[10:] == ["- **flaky**: …and 140 more"]
+    # the other source is not crowded out, and the heading still counts sources
+    assert _problem_lines(text, "other") == ["- **other**: `could not fetch post-x`"]
+    assert "fetched only in part (2)" in text
+
+
+@pytest.mark.parametrize("count", (1, 10))
+def test_failure_report_lists_up_to_ten_problems_in_full(count):
+    partial = [("flaky", f"could not fetch post-{i}") for i in range(count)]
+    text = failure_report("blogs", failed=[], partial=partial)
+    assert len(_problem_lines(text, "flaky")) == count
+    assert "more" not in text
+
+
+def test_failure_report_counts_a_single_problem_left_out():
+    partial = [("flaky", f"could not fetch post-{i}") for i in range(11)]
+    text = failure_report("blogs", failed=[], partial=partial)
+    assert _problem_lines(text, "flaky")[10:] == ["- **flaky**: …and 1 more"]
+
+
+def test_failure_report_fits_in_an_issue_body():
+    """Ten long lines for each of many sources is still too much: the report is cut at a
+    line, says how many lines it left out, and keeps the failed sources, which come first."""
+    failed = [(f"dead-{i}", "ConnectionError: " + "x" * 600) for i in range(20)]
+    partial = [(f"flaky-{i}", f"post-{n}: " + "y" * 600) for i in range(40) for n in range(10)]
+    text = failure_report("blogs", failed=failed, partial=partial)
+
+    assert len(text) <= 60_000
+    lines = text.splitlines()
+    shown = [line for line in lines if line.startswith("- ")]
+    # no line is cut in the middle, where it would leave its inline code open
+    assert all(line.endswith("…`") for line in shown)
+    assert all(_problem_lines(text, f"dead-{i}") for i in range(20))
+    left_out = re.fullmatch(r"…and (\d+) more lines left out to fit in an issue\.", lines[-1])
+    assert left_out, lines[-1]
+    assert len(shown) + int(left_out.group(1)) == 20 + 400
+    # most of the room is used
+    assert len(text) > 50_000
+
+
+def test_failure_report_of_ordinary_size_is_not_cut():
+    failed = [(f"dead-{i}", "ConnectionError: " + "x" * 600) for i in range(19)]
+    text = failure_report("blogs", failed=failed, partial=[])
+    assert text.count("- **dead-") == 19
+    assert "left out" not in text
