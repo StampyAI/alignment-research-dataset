@@ -1149,13 +1149,21 @@ _WP_PARKED = b"<!DOCTYPE html><html><head><title>Parked</title></head><body><p>P
 # what the failing page does: the arguments of a fake response, or an exception to raise
 _WP_LATER_PAGE_FAILURES = {
     "403": {"status": 403},
-    "410": {"status": 410},
     "500": {"status": 500},
     "503": {"status": 503},
-    "not-a-feed": {"content": _WP_PARKED},
     "timeout": requests.exceptions.ReadTimeout("read timed out"),
     "connection-error": requests.exceptions.ConnectionError("connection reset"),
 }
+# The ways a WordPress site says "no more pages" (second review of #263). The blogs we
+# fetch all answer 404 (checked live 2026-11-29), but others answer 410, or 200 with the
+# theme's "nothing found" page or the homepage. After the first page none of these is a
+# failure: reporting one would keep the standing issue open for good.
+_WP_END_OF_PAGINATION = {
+    "404": {"status": 404},
+    "410": {"status": 410},
+    "not-a-feed": {"content": _WP_PARKED},
+}
+_WP_FIRST_PAGE_FAILURES = {**_WP_LATER_PAGE_FAILURES, **_WP_END_OF_PAGINATION}
 
 
 def _wp_getter(pages):
@@ -1196,7 +1204,7 @@ def test_wordpress_blog_items_list_keeps_earlier_pages_when_a_later_page_fails(
     assert len(problems) == 1 and "page 3" in problems[0]
 
 
-@pytest.mark.parametrize("failure", _WP_LATER_PAGE_FAILURES.values(), ids=_WP_LATER_PAGE_FAILURES)
+@pytest.mark.parametrize("failure", _WP_FIRST_PAGE_FAILURES.values(), ids=_WP_FIRST_PAGE_FAILURES)
 @patch("align_data.common.retry.time.sleep")
 def test_wordpress_blog_items_list_raises_when_the_first_page_fails(
     mock_sleep, failure, fake_response
@@ -1208,18 +1216,23 @@ def test_wordpress_blog_items_list_raises_when_the_first_page_fails(
             blog.items_list
 
 
-def test_wordpress_blog_items_list_404_past_last_page_is_not_logged_as_an_error(
-    caplog, fake_response
+@pytest.mark.parametrize("answer", _WP_END_OF_PAGINATION.values(), ids=_WP_END_OF_PAGINATION)
+def test_wordpress_blog_items_list_end_of_pagination_is_not_a_problem(
+    answer, caplog, fake_response
 ):
     blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
     pages = {
         1: fake_response(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
-        2: fake_response(status=404),
+        2: fake_response(**answer),
     }
     with caplog.at_level(logging.INFO), patch("requests.get", _wp_getter(pages)):
         assert blog.items_list == ["https://www.bla.yudkowsky.net/post-1"]
+    # nothing for the log's errors or for the end-of-run report...
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert blog.take_problems() == []
+    # ...but the log still says where pagination stopped
+    stops = [r.getMessage() for r in caplog.records if "stopping pagination" in r.getMessage()]
+    assert len(stops) == 1 and "blog" in stops[0] and "page 2" in stops[0]
 
 
 def test_deepmind_technical_items_list_passes_timeout():
