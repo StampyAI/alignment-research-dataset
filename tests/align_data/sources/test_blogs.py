@@ -1146,8 +1146,11 @@ def test_wordpress_blog_items_list_raises_when_feed_is_not_a_feed(fake_response)
 # Only the first page failing means the feed itself is broken.
 
 _WP_PARKED = b"<!DOCTYPE html><html><head><title>Parked</title></head><body><p>Parked<br></body></html>"
+# a feed page cut short before its first post: a feed, but not a usable one
+_WP_BROKEN_FEED = _wp_feed("Blog - Page 3", "https://www.bla.yudkowsky.net/post-3")[:120]
 # what the failing page does: the arguments of a fake response, or an exception to raise
 _WP_LATER_PAGE_FAILURES = {
+    "broken-feed": {"content": _WP_BROKEN_FEED},
     "403": {"status": 403},
     "500": {"status": 500},
     "503": {"status": 503},

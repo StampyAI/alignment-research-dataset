@@ -723,7 +723,7 @@ def test_failure_report_counts_a_single_problem_left_out():
 
 def test_failure_report_fits_in_an_issue_body():
     """Ten long lines for each of many sources is still too much: the report is cut at a
-    line, says how many lines it left out, and keeps the failed sources, which come first."""
+    line, says how many problems it left out, and keeps the failed sources, which come first."""
     failed = [(f"dead-{i}", "ConnectionError: " + "x" * 600) for i in range(20)]
     partial = [(f"flaky-{i}", f"post-{n}: " + "y" * 600) for i in range(40) for n in range(10)]
     text = failure_report("blogs", failed=failed, partial=partial)
@@ -734,11 +734,30 @@ def test_failure_report_fits_in_an_issue_body():
     # no line is cut in the middle, where it would leave its inline code open
     assert all(line.endswith("…`") for line in shown)
     assert all(_problem_lines(text, f"dead-{i}") for i in range(20))
-    left_out = re.fullmatch(r"…and (\d+) more lines left out to fit in an issue\.", lines[-1])
+    left_out = re.fullmatch(r"…and (\d+) more problems left out to fit in an issue\.", lines[-1])
     assert left_out, lines[-1]
     assert len(shown) + int(left_out.group(1)) == 20 + 400
     # most of the room is used
     assert len(text) > 50_000
+
+
+def test_failure_report_cut_counts_the_problems_behind_each_line():
+    """A source's "…and N more" line stands for N problems, and the count of what was cut
+    off says so."""
+    partial = [(f"flaky-{i}", f"post-{n}: " + "y" * 600) for i in range(40) for n in range(150)]
+    text = failure_report("blogs", failed=[], partial=partial)
+
+    assert len(text) <= 60_000
+    lines = text.splitlines()
+    shown = 0
+    for line in lines:
+        if more := re.fullmatch(r"- \*\*flaky-\d+\*\*: …and (\d+) more", line):
+            shown += int(more.group(1))
+        elif line.startswith("- "):
+            shown += 1
+    left_out = re.fullmatch(r"…and (\d+) more problems left out to fit in an issue\.", lines[-1])
+    assert left_out, lines[-1]
+    assert shown + int(left_out.group(1)) == 40 * 150
 
 
 def test_failure_report_of_ordinary_size_is_not_cut():

@@ -51,44 +51,49 @@ def failure_report(name: str, failed: List[Tuple[str, str]], partial: List[Tuple
         by_source = {}
         for source, problem in items:
             by_source.setdefault(source, []).append(problem)
-        lines = ["", f"### {title} ({len(by_source)})", ""]
+        # each line with the number of problems it stands for
+        lines = [("", 0), (f"### {title} ({len(by_source)})", 0), ("", 0)]
         for source, problems in by_source.items():
             shown = problems[:REPORT_MAX_PROBLEMS_PER_SOURCE]
-            lines += [f"- **{source}**: {_inert(problem)}" for problem in shown]
-            if len(problems) > len(shown):
-                lines.append(f"- **{source}**: …and {len(problems) - len(shown)} more")
+            lines += [(f"- **{source}**: {_inert(problem)}", 1) for problem in shown]
+            if rest := len(problems) - len(shown):
+                lines.append((f"- **{source}**: …and {rest} more", rest))
         return lines
 
     lines = [
-        f"The last `{name}` fetch could not get everything. The fetch job rewrites this "
-        "issue on every run and closes it after a run without failures.",
+        (
+            f"The last `{name}` fetch could not get everything. The fetch job rewrites this "
+            "issue on every run and closes it after a run without failures.",
+            0,
+        ),
         *section("Sources that could not be fetched", failed),
         *section("Sources fetched only in part", partial),
     ]
     return "\n".join(_fit(lines, REPORT_MAX_LENGTH)) + "\n"
 
 
-def _fit(lines: List[str], limit: int) -> List[str]:
-    """`lines` if they fit in `limit` characters once joined, otherwise as many whole
-    lines from the start as fit, followed by a count of the list items left out."""
-    if sum(len(line) + 1 for line in lines) <= limit:
-        return lines
-
-    def items(some_lines):
-        return sum(line.startswith("- ") for line in some_lines)
+def _fit(lines: List[Tuple[str, int]], limit: int) -> List[str]:
+    """The text of `lines` if it fits in `limit` characters once joined, otherwise as many
+    whole lines from the start as fit, followed by a count of the problems left out. Each
+    line comes with the number of problems it stands for."""
+    if sum(len(text) + 1 for text, _ in lines) <= limit:
+        return [text for text, _ in lines]
 
     room = limit - 100  # for the closing line
     kept, length = [], 0
-    for line in lines:
-        if length + len(line) + 1 > room:
+    for text, count in lines:
+        if length + len(text) + 1 > room:
             break
-        kept.append(line)
-        length += len(line) + 1
+        kept.append((text, count))
+        length += len(text) + 1
     # don't end on a heading with nothing under it
-    while len(kept) > 1 and not kept[-1].startswith("- "):
+    while len(kept) > 1 and not kept[-1][1]:
         kept.pop()
-    left_out = items(lines) - items(kept)
-    return kept + ["", f"…and {left_out} more lines left out to fit in an issue."]
+    left_out = sum(count for _, count in lines) - sum(count for _, count in kept)
+    return [text for text, _ in kept] + [
+        "",
+        f"…and {left_out} more problems left out to fit in an issue.",
+    ]
 
 
 def _inert(text: str, limit: int = 500) -> str:
