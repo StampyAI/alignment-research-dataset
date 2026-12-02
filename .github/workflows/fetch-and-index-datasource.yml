@@ -34,6 +34,12 @@ jobs:
     concurrency:
       group: fetch-${{ inputs.datasource }}
       cancel-in-progress: false
+    # For the standing issue about failing sources (last step). Naming any permission
+    # drops the ones not named, so the checkout's read access is named too. The
+    # workflows that call this one must grant at least the same.
+    permissions:
+      contents: read
+      issues: write
 
     steps:
     - name: Checkout repository
@@ -68,7 +74,21 @@ jobs:
         ARD_DB_HOST: ${{ secrets.ARD_DB_HOST }}
         ARD_DB_NAME: alignment_research_dataset
         LW_GRAPHQL_ACCESS: ${{ secrets.LW_GRAPHQL_ACCESS }}
+        # The blogs write the sources they could not fetch here instead of failing.
+        FETCH_FAILURES_FILE: ${{ runner.temp }}/fetch-failures.md
       run: python main.py fetch ${{ inputs.datasource }}
+
+    # One dead blog would otherwise turn this job red on every run. Its failures go
+    # to one issue instead, opened once, rewritten on each run and closed after a
+    # clean one. Also runs when the fetch step failed: without a report file the
+    # script leaves the issue alone.
+    - name: Report failing blog sources
+      if: ${{ !cancelled() && inputs.datasource == 'blogs' }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: bash .github/scripts/report-failing-sources.sh "${{ runner.temp }}/fetch-failures.md" "Blog sources failing"
 
   update_index:
     needs: fetch_dataset

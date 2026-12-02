@@ -8,7 +8,7 @@ from dateutil.parser import ParserError
 from tqdm import tqdm
 
 from align_data.sources.articles.parsers import item_metadata
-from align_data.common.html_dataset import HTMLDataset, RSSDataset
+from align_data.common.html_dataset import HTMLDataset, RSSDataset, fetch_page
 
 logger = logging.getLogger(__name__)
 
@@ -120,9 +120,18 @@ class DeepMindTechnicalBlog(HTMLDataset):
         with tqdm(desc=f"Loading {self.name} pages") as pbar:
             while True:
                 logger.info(f"Fetching entries from {self.url}")
-                response = requests.get(
-                    self.url, allow_redirects=True, params={"73df3071_page": page}
-                )
+                try:
+                    response = fetch_page(self.url, params={"73df3071_page": page})
+                except requests.exceptions.RequestException as e:
+                    # If the first page fails, the blog itself is unreachable. Later on,
+                    # the pages listed so far are still good: keep them.
+                    if page == 1:
+                        raise
+                    self.add_problem(
+                        f"fetching page {page} failed, keeping the "
+                        f"{len(articles)} posts from earlier pages: {type(e).__name__}: {e}"
+                    )
+                    break
                 soup = BeautifulSoup(response.content, "html.parser")
                 items = soup.select(self.item_selector)
                 if not items:

@@ -1,10 +1,10 @@
 from dataclasses import dataclass
 import logging
 
-import feedparser
+import requests
 from tqdm import tqdm
 
-from align_data.common.html_dataset import RSSDataset
+from align_data.common.html_dataset import InvalidFeedError, RSSDataset, fetch_feed
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,29 @@ class WordpressBlog(RSSDataset):
                 paged_url = f"{self.feed_url}?paged={page_number}"
                 logger.info(f"Fetching {paged_url}")
 
-                feed = feedparser.parse(paged_url)
+                try:
+                    feed = fetch_feed(paged_url)
+                except (requests.exceptions.RequestException, InvalidFeedError) as e:
+                    # If the first page fails, the feed itself is broken.
+                    if page_number == 1:
+                        raise
+                    # Past the last page, WordPress answers /feed?paged=N with a 404. Some
+                    # sites answer with a 410 instead, or with a page that is not a feed
+                    # (the homepage, the theme's "nothing found"). Those are the normal end
+                    # of pagination. Anything else is a real failure, but the pages
+                    # fetched so far are still good: keep them.
+                    status = getattr(getattr(e, "response", None), "status_code", None)
+                    if isinstance(e, InvalidFeedError) or status in (404, 410):
+                        logger.info(
+                            f"{self.name}: page {page_number} is not a feed ({e}), "
+                            "stopping pagination"
+                        )
+                    else:
+                        self.add_problem(
+                            f"fetching page {page_number} failed, keeping the "
+                            f"{len(self.items)} posts from earlier pages: {type(e).__name__}: {e}"
+                        )
+                    break
                 title = feed.get("feed", {}).get("title")
                 if not title or title == prev_title:
                     break

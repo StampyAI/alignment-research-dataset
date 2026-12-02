@@ -1,11 +1,16 @@
+import logging
 import os
 from unittest.mock import patch, Mock
 
 import feedparser
 import pytest
+import requests
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
 
+from align_data import settings
+from align_data.common.alignment_dataset import AlignmentDataset, MultiDataset
+from align_data.common.html_dataset import HTMLDataset, InvalidFeedError, RSSDataset
 from align_data.sources.blogs import (
     BLOG_DATASETS,
     BLOG_REGISTRY,
@@ -429,7 +434,7 @@ def test_medium_process_entry():
         }
 
 
-def test_substack_blog_process_entry():
+def test_substack_blog_process_entry(fake_response):
     dataset = SubstackBlog(name="blog", url="https://blog.substack.com")
     contents = {
         "entries": [
@@ -444,7 +449,9 @@ def test_substack_blog_process_entry():
         ]
     }
     # Setup the items list contents
-    with patch("feedparser.parse", return_value=contents):
+    with patch("requests.get", return_value=fake_response()), patch(
+        "feedparser.parse", return_value=contents
+    ):
         dataset.items_list
 
     assert dataset.process_entry("http://example.org/bla").to_dict() == {
@@ -488,8 +495,9 @@ def test_wordpress_blog_setup():
     assert blog.name == "blog_name"
 
 
+@patch("requests.get", return_value=Mock(content=b""))
 @patch("feedparser.parse", return_value=WORDPRESS_FEED)
-def test_wordpress_blog_items_list(feedparser_parse):
+def test_wordpress_blog_items_list(feedparser_parse, requests_get):
     blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
     assert blog.items_list == ["https://www.yudkowsky.net/other/fiction/prospiracy-theory"]
 
@@ -512,8 +520,9 @@ def test_wordpress_blog_get_published_date():
     assert date_published == parse("2023-06-26T13:40:01Z")
 
 
+@patch("requests.get", return_value=Mock(content=b""))
 @patch("feedparser.parse", return_value=WORDPRESS_FEED)
-def test_wordpress_blog_process_entry(feedparser_parse):
+def test_wordpress_blog_process_entry(feedparser_parse, requests_get):
     blog = WordpressBlog(
         name="blog_name",
         url="https://www.bla.yudkowsky.net",
@@ -951,15 +960,17 @@ def test_heim_blog_is_registered_in_blogs():
 
 
 @pytest.fixture
-def heim_blog():
+def heim_blog(fake_response):
     # A fresh instance, so that nothing leaks into the shared one in BLOG_DATASETS
     dataset = GhostBlog(name="heim_blog", url="https://blog.heim.xyz", authors=["Lennart Heim"])
     # Serve the saved feed instead of hitting the network
-    with patch(
-        "feedparser.parse", side_effect=lambda url: _real_feedparser_parse(HEIM_FEED)
-    ) as parse:
+    with open(HEIM_FEED, "rb") as f:
+        feed = f.read()
+    with patch("requests.get", return_value=fake_response(feed)) as mock_get:
         dataset.items_list
-    parse.assert_called_once_with("https://blog.heim.xyz/rss/")
+    mock_get.assert_called_once()
+    assert mock_get.call_args.args[0] == "https://blog.heim.xyz/rss/"
+    assert mock_get.call_args.kwargs["timeout"] == settings.REQUEST_TIMEOUT
     return dataset
 
 
@@ -1075,3 +1086,404 @@ def test_ghost_blog_cover_image_dropped_before_ignored_selectors():
 def test_ghost_blog_get_text_missing(item):
     dataset = GhostBlog(name="bla", url="https://ble.ble.com")
     assert not dataset._get_text(item)
+
+
+# --- Network timeouts and loud feed failures (#254) ---------------------------
+
+
+def _wp_feed(title, link):
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>{title}</title>
+    <link>https://www.bla.yudkowsky.net</link>
+    <item><title>{title}</title><link>{link}</link></item>
+  </channel>
+</rss>
+""".encode()
+
+
+def test_wordpress_blog_items_list_stops_on_404_past_last_page(fake_response):
+    """WordPress answers `/feed?paged=N` past the last page with a 404 (checked live
+    2026-11-11). That 404 ends pagination and must not be mistaken for a dead feed."""
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    pages = {
+        1: fake_response(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
+        2: fake_response(_wp_feed("Blog - Page 2", "https://www.bla.yudkowsky.net/post-2")),
+        3: fake_response(status=404),
+    }
+
+    def getter(url, *args, **kwargs):
+        assert kwargs["timeout"] == settings.REQUEST_TIMEOUT
+        return pages[int(url.rsplit("paged=", 1)[1])]
+
+    with patch("requests.get", getter):
+        assert blog.items_list == [
+            "https://www.bla.yudkowsky.net/post-1",
+            "https://www.bla.yudkowsky.net/post-2",
+        ]
+
+
+def test_wordpress_blog_items_list_raises_when_feed_is_dead(fake_response):
+    """A 404 on the *first* page means the feed URL is broken: loud, not an empty blog."""
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    with patch("requests.get", return_value=fake_response(status=404)):
+        with pytest.raises(requests.exceptions.HTTPError):
+            blog.items_list
+
+
+def test_wordpress_blog_items_list_raises_when_feed_is_not_a_feed(fake_response):
+    """A first page that answers 200 with something other than a feed (e.g. a parked
+    domain) is loud too, not an empty blog."""
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    page = b"<!DOCTYPE html><html><head><title>Parked</title></head><body><p>Parked<br></body></html>"
+    with patch("requests.get", return_value=fake_response(page)):
+        with pytest.raises(InvalidFeedError):
+            blog.items_list
+
+
+# A later page failing must not cost the pages already fetched (review of #263).
+# Only the first page failing means the feed itself is broken.
+
+_WP_PARKED = b"<!DOCTYPE html><html><head><title>Parked</title></head><body><p>Parked<br></body></html>"
+# what the failing page does: the arguments of a fake response, or an exception to raise
+_WP_LATER_PAGE_FAILURES = {
+    "403": {"status": 403},
+    "500": {"status": 500},
+    "503": {"status": 503},
+    "timeout": requests.exceptions.ReadTimeout("read timed out"),
+    "connection-error": requests.exceptions.ConnectionError("connection reset"),
+}
+# The ways a WordPress site says "no more pages" (second review of #263). The blogs we
+# fetch all answer 404 (checked live 2026-11-29), but others answer 410, or 200 with the
+# theme's "nothing found" page or the homepage. After the first page none of these is a
+# failure: reporting one would keep the standing issue open for good.
+_WP_END_OF_PAGINATION = {
+    "404": {"status": 404},
+    "410": {"status": 410},
+    "not-a-feed": {"content": _WP_PARKED},
+}
+_WP_FIRST_PAGE_FAILURES = {**_WP_LATER_PAGE_FAILURES, **_WP_END_OF_PAGINATION}
+
+
+def _wp_getter(pages):
+    """A fake `requests.get` serving `pages` by page number; an exception is raised instead."""
+
+    def getter(url, *args, **kwargs):
+        page = pages[int(url.rsplit("paged=", 1)[1])]
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    return getter
+
+
+@pytest.mark.parametrize("failure", _WP_LATER_PAGE_FAILURES.values(), ids=_WP_LATER_PAGE_FAILURES)
+@patch("align_data.common.retry.time.sleep")
+def test_wordpress_blog_items_list_keeps_earlier_pages_when_a_later_page_fails(
+    mock_sleep, failure, caplog, fake_response
+):
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    pages = {
+        1: fake_response(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
+        2: fake_response(_wp_feed("Blog - Page 2", "https://www.bla.yudkowsky.net/post-2")),
+        3: failure if isinstance(failure, Exception) else fake_response(**failure),
+    }
+    with caplog.at_level(logging.INFO), patch("requests.get", _wp_getter(pages)):
+        assert blog.items_list == [
+            "https://www.bla.yudkowsky.net/post-1",
+            "https://www.bla.yudkowsky.net/post-2",
+        ]
+
+    # unlike the 404 that ends every WordPress feed, this is a failure and is logged as one
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "blog" in errors[0] and "page 3" in errors[0]
+    # and it is kept for the end-of-run report
+    problems = blog.take_problems()
+    assert len(problems) == 1 and "page 3" in problems[0]
+
+
+@pytest.mark.parametrize("failure", _WP_FIRST_PAGE_FAILURES.values(), ids=_WP_FIRST_PAGE_FAILURES)
+@patch("align_data.common.retry.time.sleep")
+def test_wordpress_blog_items_list_raises_when_the_first_page_fails(
+    mock_sleep, failure, fake_response
+):
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    page = failure if isinstance(failure, Exception) else fake_response(**failure)
+    with patch("requests.get", _wp_getter({1: page})):
+        with pytest.raises((requests.exceptions.RequestException, InvalidFeedError)):
+            blog.items_list
+
+
+@pytest.mark.parametrize("answer", _WP_END_OF_PAGINATION.values(), ids=_WP_END_OF_PAGINATION)
+def test_wordpress_blog_items_list_end_of_pagination_is_not_a_problem(
+    answer, caplog, fake_response
+):
+    blog = WordpressBlog(name="blog", url="https://www.bla.yudkowsky.net")
+    pages = {
+        1: fake_response(_wp_feed("Blog", "https://www.bla.yudkowsky.net/post-1")),
+        2: fake_response(**answer),
+    }
+    with caplog.at_level(logging.INFO), patch("requests.get", _wp_getter(pages)):
+        assert blog.items_list == ["https://www.bla.yudkowsky.net/post-1"]
+    # nothing for the log's errors or for the end-of-run report...
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert blog.take_problems() == []
+    # ...but the log still says where pagination stopped
+    stops = [r.getMessage() for r in caplog.records if "stopping pagination" in r.getMessage()]
+    assert len(stops) == 1 and "blog" in stops[0] and "page 2" in stops[0]
+
+
+def test_deepmind_technical_items_list_passes_timeout():
+    dataset = DeepMindTechnicalBlog(name="bla", url="http://bla.com")
+    with patch("requests.get", return_value=Mock(content="")) as mock_get:
+        assert dataset.items_list == []
+    assert mock_get.call_args.kwargs["timeout"] == settings.REQUEST_TIMEOUT
+
+
+def test_gwern_get_article_passes_timeout():
+    dataset = GwernBlog(name="gwern_blog", url="https://www.gwern.net/", authors=["Gwern Branwen"])
+    with patch("requests.get", return_value="article contents") as mock_get:
+        dataset._get_article("http://bla.com")
+    assert mock_get.call_args.kwargs["timeout"] == settings.REQUEST_TIMEOUT
+
+
+# --- Per-article and listing fetches are retried (review of #263) --------------
+
+_TRANSIENT = (
+    requests.exceptions.ConnectionError("connection reset"),
+    requests.exceptions.ReadTimeout("read timed out"),
+)
+_GWERN_MARKDOWN = f"""
+    ---
+    title: "The Scaling Hypothesis"
+    created: 2020-05-28
+    ...
+    {SAMPLE_HTML}
+    """
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_gwern_get_article_retries_transient_errors(mock_sleep):
+    dataset = GwernBlog(name="gwern_blog", url="https://www.gwern.net/", authors=["Gwern Branwen"])
+    with patch("requests.get", side_effect=[*_TRANSIENT, "article contents"]) as mock_get:
+        assert dataset._get_article("http://bla.com") == "article contents"
+    assert mock_get.call_count == 3
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_gwern_fetch_entries_skips_only_the_article_that_fails(mock_sleep):
+    dataset = GwernBlog(name="gwern_blog", url="https://www.gwern.net/", authors=["Gwern Branwen"])
+    dataset.COOLDOWN = 0
+
+    def getter(url, *args, **kwargs):
+        if "Clippy" in url:
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return Mock(text=_GWERN_MARKDOWN, status_code=200, headers={})
+
+    with patch("requests.get", getter), patch.object(
+        dataset, "_load_outputted_items", return_value=set()
+    ):
+        fetched = [entry.url for entry in dataset.fetch_entries()]
+
+    assert fetched == [url for url in dataset.items_list if "Clippy" not in url]
+    assert len(fetched) == 6
+
+
+def _deepmind_page(page):
+    html = "".join(
+        f'<div class="w-dyn-item"><div class="c_card_list__item__blog">{i}</div></div>'
+        for i in range(page * 10 - 10, page * 10)
+    )
+    return Mock(content=f"<div>{html}</div>")
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_deepmind_technical_items_list_retries_transient_errors(mock_sleep):
+    dataset = DeepMindTechnicalBlog(name="bla", url="http://bla.com")
+    responses = [*_TRANSIENT, _deepmind_page(1), Mock(content="")]
+    with patch("requests.get", side_effect=responses) as mock_get:
+        assert len(dataset.items_list) == 10
+    assert mock_get.call_count == 4
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_deepmind_technical_items_list_keeps_earlier_pages_when_a_later_page_fails(
+    mock_sleep, caplog
+):
+    dataset = DeepMindTechnicalBlog(name="bla", url="http://bla.com")
+
+    def getter(url, *args, **kwargs):
+        page = kwargs["params"]["73df3071_page"]
+        if page == 3:
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return _deepmind_page(page)
+
+    with patch("requests.get", getter):
+        assert len(dataset.items_list) == 20
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "bla" in errors[0] and "page 3" in errors[0]
+    problems = dataset.take_problems()
+    assert len(problems) == 1 and "page 3" in problems[0]
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_deepmind_technical_items_list_raises_when_the_first_page_fails(mock_sleep):
+    dataset = DeepMindTechnicalBlog(name="bla", url="http://bla.com")
+    with patch("requests.get", side_effect=requests.exceptions.ReadTimeout("read timed out")):
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            dataset.items_list
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_blogs_run_fetches_the_blogs_after_one_whose_articles_keep_failing(mock_sleep):
+    """A blog given up on after failures in a row is reported like a dead feed, and the
+    blogs after it are still fetched."""
+    index = "".join(f'<article><a href="/a{i}">article {i}</a></article>' for i in range(5))
+
+    def get(url, **kwargs):
+        if url in ("https://stalled.bla", "https://alive.bla"):
+            return Mock(content=index)
+        if "stalled.bla" in url:
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return Mock(content=f"<article><h1>A post</h1>{SAMPLE_HTML}</article>")
+
+    blogs = MultiDataset(
+        name="blogs",
+        datasets=[
+            HTMLDataset(name="stalled", url="https://stalled.bla"),
+            HTMLDataset(name="alive", url="https://alive.bla"),
+        ],
+        skipped_dataset_errors=(requests.exceptions.RequestException, InvalidFeedError),
+    )
+    with patch("requests.get", side_effect=get), patch.object(
+        HTMLDataset, "_load_outputted_items", return_value=set()
+    ):
+        fetched = [article.url for article in blogs.fetch_entries()]
+
+    assert fetched == [f"https://alive.bla/a{i}" for i in range(5)]
+    with pytest.raises(RuntimeError, match="stalled: ReadTimeout"):
+        blogs.finish()
+
+
+# --- One dead blog must not stop the other blogs (#254) ------------------------
+
+
+def test_only_the_blogs_group_continues_past_a_failing_source():
+    """Blogs are independent sites, so one being down says nothing about the rest. The
+    other groups keep stopping at the first error (YouTube relies on that to stop the
+    run when its proxy is down)."""
+    from align_data.sources.agisf import AGISF_DATASETS
+    from align_data.sources.articles import ARTICLES_REGISTRY
+    from align_data.sources.youtube import YOUTUBE_REGISTRY
+
+    def multi(registry):
+        return [d for d in registry if isinstance(d, MultiDataset)]
+
+    # for the blogs: a network failure or a feed that is not a feed, nothing broader
+    assert [d.skipped_dataset_errors for d in multi(BLOG_REGISTRY)] == [
+        (requests.exceptions.RequestException, InvalidFeedError)
+    ]
+    others = multi(AGISF_DATASETS) + multi(ARTICLES_REGISTRY) + multi(YOUTUBE_REGISTRY)
+    assert len(others) == 3
+    assert not any(d.skipped_dataset_errors for d in others)
+
+
+def test_blogs_run_stops_for_an_error_that_is_not_a_network_failure():
+    """E.g. the database being down: not one traceback per blog, the run just stops."""
+    blogs = _blogs_multidataset()
+    with patch.object(
+        AlignmentDataset, "_load_outputted_items", side_effect=RuntimeError("database is down")
+    ) as load:
+        with pytest.raises(RuntimeError, match="database is down"):
+            list(blogs.fetch_entries())
+    assert load.call_count == 1
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_blogs_run_fetches_the_blogs_after_a_dead_feed(mock_sleep, fake_response):
+    """The real failure this is for: a dead feed in the middle of the blogs list. The
+    blogs after it are still fetched, and the run fails at the end naming the dead one."""
+    feed = _wp_feed("Alive", "https://alive.bla/post")
+
+    def get(url, **kwargs):
+        if "dead.bla" in url:
+            return fake_response(b"Not found", status=404)
+        if "gone.bla" in url:
+            raise requests.exceptions.ConnectionError("Name or service not known")
+        if url == "https://alive.bla/rss.xml":
+            return fake_response(feed)
+        raise AssertionError(f"unexpected fetch of {url}")
+
+    blogs = MultiDataset(
+        name="blogs",
+        datasets=[
+            WordpressBlog(name="dead", url="https://dead.bla"),
+            RSSDataset(name="gone", url="https://gone.bla"),
+            RSSDataset(name="alive", url="https://alive.bla"),
+        ],
+        skipped_dataset_errors=(requests.exceptions.RequestException, InvalidFeedError),
+    )
+    with patch("requests.get", side_effect=get), patch.object(
+        RSSDataset, "_load_outputted_items", return_value=set()
+    ), patch.object(RSSDataset, "process_entry", side_effect=lambda url: Mock(source="alive", url=url)):
+        fetched = [article.url for article in blogs.fetch_entries()]
+
+    assert fetched == ["https://alive.bla/post"]
+    with pytest.raises(RuntimeError) as err:
+        blogs.finish()
+    assert "dead: HTTPError" in str(err.value)
+    assert "gone: ConnectionError" in str(err.value)
+    assert "alive" not in str(err.value)
+
+
+# --- The blogs report their failures instead of failing the job (review of #263) ---
+
+
+@patch("align_data.common.retry.time.sleep")
+def test_blogs_run_reports_failing_sources_to_the_report_file(mock_sleep, tmp_path, fake_response):
+    """What the scheduled job does: a dead feed, a blog whose later page fails and a post
+    that cannot be fetched all end up in the report, and the run itself passes."""
+    index = '<article><a href="/a0">0</a></article><article><a href="/a1">1</a></article>'
+
+    def get(url, **kwargs):
+        if "dead.bla" in url:
+            return fake_response(b"Not found", status=404)
+        if url == "https://paged.bla/feed?paged=1":
+            return fake_response(_wp_feed("Paged", "https://paged.bla/post-1"))
+        if url == "https://paged.bla/feed?paged=2":
+            return fake_response(status=503)
+        if url == "https://html.bla":
+            return Mock(content=index)
+        if url == "https://html.bla/a0":
+            raise requests.exceptions.ReadTimeout("read timed out")
+        if url == "https://html.bla/a1":
+            return Mock(content=f"<article><h1>A post</h1>{SAMPLE_HTML}</article>")
+        raise AssertionError(f"unexpected fetch of {url}")
+
+    blogs = MultiDataset(
+        name="blogs",
+        datasets=[
+            WordpressBlog(name="dead", url="https://dead.bla"),
+            WordpressBlog(name="paged", url="https://paged.bla"),
+            HTMLDataset(name="html", url="https://html.bla"),
+        ],
+        skipped_dataset_errors=(requests.exceptions.RequestException, InvalidFeedError),
+    )
+    report = tmp_path / "failures.md"
+    paged_post = Mock(source="paged", url="https://paged.bla/post-1")
+    with patch("requests.get", side_effect=get), patch.object(
+        AlignmentDataset, "_load_outputted_items", return_value=set()
+    ), patch.object(WordpressBlog, "process_entry", return_value=paged_post):
+        fetched = [article.url for article in blogs.fetch_entries()]
+        with patch.object(settings, "FETCH_FAILURES_FILE", str(report)):
+            blogs.finish()
+
+    assert fetched == ["https://paged.bla/post-1", "https://html.bla/a1"]
+    text = report.read_text()
+    assert "- **dead**: `HTTPError: 404 error`" in text
+    assert "- **paged**: `fetching page 2 failed" in text
+    assert "- **html**: `could not fetch https://html.bla/a0: ReadTimeout: read timed out`" in text

@@ -11,6 +11,12 @@ jobs:
       matrix:
         datasource: ${{ fromJson(vars.DAILY_DATASOURCES) }}
 
+    # The called workflow keeps a standing issue about failing blog sources. It cannot
+    # have more permissions than the job that calls it.
+    permissions:
+      contents: read
+      issues: write
+
     uses: ./.github/workflows/fetch-and-index-datasource.yml
     with:
       datasource: ${{ matrix.datasource }}

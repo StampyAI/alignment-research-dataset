@@ -94,3 +94,12 @@ def test_process_entry():
         "title": "Why not just?",
         "url": "https://aisafety.info?state=1234",
     }
+
+
+@patch("align_data.sources.stampy.stampy.requests.get")
+def test_coda_get_uses_the_shared_request_timeout(mock_get):
+    """The timeout is the project-wide setting, not a number of its own."""
+    mock_get.return_value = _resp(200, {"items": []})
+    with patch.object(stampy_mod, "REQUEST_TIMEOUT", 7):
+        stampy_mod.get_columns()
+    assert mock_get.call_args.kwargs["timeout"] == 7

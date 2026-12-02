@@ -90,6 +90,15 @@ PINECONE_NAMESPACE = os.environ.get(
 LW_GRAPHQL_ACCESS = os.environ.get("LW_GRAPHQL_ACCESS")
 
 ### MISCELLANEOUS ###
+# Seconds before an HTTP fetch (blogs, feeds, Coda) gives up. Without one, a server
+# that accepts the connection and then stalls blocks the daily run forever (#254).
+REQUEST_TIMEOUT = 30
+
+# Where a group of sources that carries on past a failing one (the blogs) writes the
+# sources it could not fetch, instead of failing the run. Set by the fetch workflow,
+# which turns the file into one standing GitHub issue. Unset, such a run fails.
+FETCH_FAILURES_FILE = os.environ.get("FETCH_FAILURES_FILE")
+
 MIN_CONFIDENCE = float(os.environ.get("MIN_CONFIDENCE") or "0.5")
 if MIN_CONFIDENCE < 0 or MIN_CONFIDENCE > 1:
     raise ValueError(f"MIN_CONFIDENCE must be between 0 and 1 - got {MIN_CONFIDENCE}")
