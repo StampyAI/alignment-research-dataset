@@ -38,10 +38,15 @@ class WordpressBlog(RSSDataset):
                     # Past the last page, WordPress answers /feed?paged=N with a 404. Some
                     # sites answer with a 410 instead, or with a page that is not a feed
                     # (the homepage, the theme's "nothing found"). Those are the normal end
-                    # of pagination. Anything else is a real failure, but the pages
-                    # fetched so far are still good: keep them.
+                    # of pagination. Anything else, a broken feed included, is a real
+                    # failure, but the pages fetched so far are still good: keep them.
                     status = getattr(getattr(e, "response", None), "status_code", None)
-                    if isinstance(e, InvalidFeedError) or status in (404, 410):
+                    if status in (404, 410):
+                        logger.info(
+                            f"{self.name}: page {page_number} answered {status}, "
+                            "stopping pagination"
+                        )
+                    elif isinstance(e, InvalidFeedError) and not e.is_feed:
                         logger.info(
                             f"{self.name}: page {page_number} is not a feed ({e}), "
                             "stopping pagination"

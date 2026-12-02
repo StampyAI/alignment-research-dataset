@@ -21,7 +21,15 @@ logger = logging.getLogger(__name__)
 
 
 class InvalidFeedError(Exception):
-    """The feed URL answered, but not with a usable feed."""
+    """The feed URL answered, but not with a usable feed.
+
+    `is_feed` tells a broken feed (an RSS or Atom document that could not be parsed)
+    from a page that is no feed at all.
+    """
+
+    def __init__(self, message: str, is_feed: bool = False):
+        super().__init__(message)
+        self.is_feed = is_feed
 
 
 def _parse_error(feed: feedparser.FeedParserDict) -> Exception | None:
@@ -77,7 +85,9 @@ def fetch_feed(url: str) -> feedparser.FeedParserDict:
     # is a malformed feed that still yields entries.
     if not feed.get("entries") and (_parse_error(feed) or not feed.get("version")):
         reason = _parse_error(feed) or "not an RSS or Atom document"
-        raise InvalidFeedError(f"{url} did not return a usable feed: {reason}")
+        raise InvalidFeedError(
+            f"{url} did not return a usable feed: {reason}", is_feed=bool(feed.get("version"))
+        )
     return feed
 
 
