@@ -467,6 +467,41 @@ def test_substack_blog_process_entry(fake_response):
     }
 
 
+def test_substack_blog_without_byline_uses_default_authors(fake_response):
+    # Substack leaves <dc:creator> out of the feed for some posts, e.g. Transformer's op-eds
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0"
+         xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Blog</title>
+      <item><title>Signed</title><link>https://blog.invalid/p/signed</link>
+        <dc:creator>mr Blobby</dc:creator><content:encoded>bla</content:encoded></item>
+      <item><title>Unsigned</title><link>https://blog.invalid/p/unsigned</link>
+        <content:encoded>bla</content:encoded></item>
+    </channel></rss>"""
+    dataset = SubstackBlog(name="blog", url="https://blog.invalid", authors=["The Blog"])
+    with patch("requests.get", return_value=fake_response(feed)):
+        dataset.items_list
+
+    def authors(url):
+        return dataset.process_entry(url).to_dict()["authors"]
+
+    assert authors("https://blog.invalid/p/signed") == ["mr Blobby"]
+    assert authors("https://blog.invalid/p/unsigned") == ["The Blog"]
+
+
+@pytest.mark.parametrize(
+    "name, feed_url",
+    (
+        ("ai_safety_newsletter", "https://newsletter.safe.ai/feed"),
+        ("transformer_news", "https://www.transformernews.ai/feed"),
+    ),
+)
+def test_newsletters_are_registered_in_blogs(name, feed_url):
+    blogs = _blogs_multidataset()
+    dataset = dict(zip(blogs.names, blogs.datasets))[name]
+    assert isinstance(dataset, SubstackBlog)
+    assert dataset.feed_url == feed_url
+
+
 WORDPRESS_FEED = {
     "entries": [
         {
