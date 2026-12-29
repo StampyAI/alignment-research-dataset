@@ -1,3 +1,4 @@
+from .ea_forum import EAForum
 from .greaterwrong import GreaterWrong
 
 GREATERWRONG_REGISTRY = [
@@ -15,7 +16,7 @@ GREATERWRONG_REGISTRY = [
         min_karma=1,
         af=True,
     ),
-    GreaterWrong(
+    EAForum(
         name="eaforum",
         base_url="https://forum.effectivealtruism.org",
         start_year=2011,
