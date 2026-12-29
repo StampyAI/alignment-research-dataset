@@ -16,8 +16,10 @@ Here are the list of sources along with sample contents:
 
 - blogs - entire websites automatically scraped
 
+  - [AI Futures Project](https://blog.aifutures.org/) - AI forecasts and policy, by the authors of AI 2027
   - [AI Impacts](https://aiimpacts.org/)
   - [AI Safety Camp](https://aisafety.camp/)
+  - [AI Safety Newsletter](https://newsletter.safe.ai/) - by the Center for AI Safety
   - [carado.moe](https://carado.moe/)
   - [Cold Takes](https://www.cold-takes.com/)
   - [DeepMind technical blogs](https://www.deepmind.com/blog-categories/technical-blogs)
@@ -29,6 +31,7 @@ Here are the list of sources along with sample contents:
   - [MIRI](https://intelligence.org/)
   - [Jacob Steinhardt's blog](https://jsteinhardt.wordpress.com/)
   - [ML Safety Newsletter](https://newsletter.mlsafety.org/)
+  - [Transformer](https://www.transformernews.ai/) - news and analysis of AI policy
   - [Transformer Circuits Thread](https://transformer-circuits.pub/)
   - [Open AI Research](https://openai.com/research/)
   - [Victoria Krakovna's blog](https://vkrakovna.wordpress.com/)

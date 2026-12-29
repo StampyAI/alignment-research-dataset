@@ -61,6 +61,21 @@ BLOG_DATASETS = [
         name="ml_safety_newsletter",
         url="https://newsletter.mlsafety.org",
     ),
+    SubstackBlog(
+        name="ai_safety_newsletter",
+        url="https://newsletter.safe.ai",
+        authors=["Center for AI Safety"],
+    ),
+    SubstackBlog(
+        name="transformer_news",
+        url="https://www.transformernews.ai",
+        authors=["Transformer"],
+    ),
+    SubstackBlog(
+        name="ai_futures_project",
+        url="https://blog.aifutures.org",
+        authors=["AI Futures Project"],
+    ),
     EleutherAI(name="eleuther.ai", url="https://blog.eleuther.ai/"),
     OpenAIResearch(name="openai.research", url="https://openai.com/research"),
     DeepMindTechnicalBlog(
