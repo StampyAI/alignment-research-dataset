@@ -493,6 +493,7 @@ def test_substack_blog_without_byline_uses_default_authors(fake_response):
     (
         ("ai_safety_newsletter", "https://newsletter.safe.ai/feed"),
         ("transformer_news", "https://www.transformernews.ai/feed"),
+        ("ai_futures_project", "https://blog.aifutures.org/feed"),
     ),
 )
 def test_newsletters_are_registered_in_blogs(name, feed_url):

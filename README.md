@@ -16,6 +16,7 @@ Here are the list of sources along with sample contents:
 
 - blogs - entire websites automatically scraped
 
+  - [AI Futures Project](https://blog.aifutures.org/) - AI forecasts and policy, by the authors of AI 2027
   - [AI Impacts](https://aiimpacts.org/)
   - [AI Safety Camp](https://aisafety.camp/)
   - [AI Safety Newsletter](https://newsletter.safe.ai/) - by the Center for AI Safety

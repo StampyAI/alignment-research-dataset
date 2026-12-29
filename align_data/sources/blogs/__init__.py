@@ -71,6 +71,11 @@ BLOG_DATASETS = [
         url="https://www.transformernews.ai",
         authors=["Transformer"],
     ),
+    SubstackBlog(
+        name="ai_futures_project",
+        url="https://blog.aifutures.org",
+        authors=["AI Futures Project"],
+    ),
     EleutherAI(name="eleuther.ai", url="https://blog.eleuther.ai/"),
     OpenAIResearch(name="openai.research", url="https://openai.com/research"),
     DeepMindTechnicalBlog(
