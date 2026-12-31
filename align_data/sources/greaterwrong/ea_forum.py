@@ -37,7 +37,12 @@ def html_to_markdown(html: str) -> str:
 
 
 class ToolError(Exception):
-    """The MCP server answered, but the tool call itself failed, e.g. for a deleted post."""
+    """The MCP server answered, but the tool call itself failed."""
+
+
+def post_id(url: str) -> str:
+    """The id in a post's URL. Unlike the slug after it, it stays the same if the post is renamed."""
+    return url.partition("/posts/")[2].partition("/")[0]
 
 
 @dataclass
@@ -57,7 +62,7 @@ class EAForum(GreaterWrong):
     MAX_PAGES = 51  # the search tool's last page is number 50
     LOOKBACK = timedelta(days=14)
     """How far before the newest stored post to look again, for posts that were tagged or
-    indexed late, or that could not be fetched last time."""
+    indexed late."""
 
     @with_retry(exceptions=(requests.exceptions.Timeout, requests.exceptions.ConnectionError))
     def call_tool(self, name: str, **arguments) -> Dict[str, Any]:
@@ -133,16 +138,22 @@ class EAForum(GreaterWrong):
         logger.info("Starting from %s", since)
         karma_threshold = get_source_config(self.name)["karma_threshold"]
 
+        stored = {post_id(url) for url in self._outputted_items[0] if url.startswith(self.base_url)}
+
         # Oldest first, so that a run that is cut short can be picked up by the next one
         for result in self.list_posts(since):
-            if result["url"] in self._outputted_items[0]:
+            if result["_id"] in stored:
                 continue
 
             time.sleep(self.COOLDOWN)
             try:
                 post = self.as_graphql(self.call_tool("get_post", postId=result["_id"]))
             except ToolError as e:
-                self.add_problem(f"could not fetch {result['url']}: {e}")
+                # Deleted posts can linger in the search. Any other error stops the run, as the
+                # next one might start too late to try a skipped post again.
+                if "No post found" not in str(e):
+                    raise
+                logger.warning("Skipping %s: %s", result["url"], e)
                 continue
             # The search results have a karma too, but it can be out of date
             if post["baseScore"] >= karma_threshold and post["htmlBody"] and self.tags_ok(post):

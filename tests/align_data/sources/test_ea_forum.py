@@ -44,9 +44,10 @@ def make_post(id_, date, **kwargs):
 class FakeForum:
     """Answers like the forum's MCP server, for the given posts."""
 
-    def __init__(self, posts, deleted=()):
+    def __init__(self, posts, deleted=(), broken=()):
         self.posts = {post["_id"]: post for post in posts}
         self.deleted = deleted
+        self.broken = broken
         self.calls = []
 
     def __call__(self, url, json, **kwargs):
@@ -54,7 +55,9 @@ class FakeForum:
         self.calls.append((name, args))
         if name == "get_post":
             if args["postId"] in self.deleted:
-                return tool_error("No post found")
+                return tool_error(f"No post found with _id {args['postId']}")
+            if args["postId"] in self.broken:
+                return tool_error("Something went wrong")
             return tool_result(self.posts[args["postId"]])
 
         posts = sorted(self.posts.values(), key=lambda post: post["postedAt"], reverse=True)
@@ -116,6 +119,13 @@ def test_items_list_looks_back_before_the_newest_stored_post(dataset):
     assert forum.fetched == ["late"]
 
 
+def test_items_list_recognises_a_renamed_post(dataset):
+    dataset._outputted_items = ({f"{FORUM}/posts/renamed/old-slug"}, set())
+    forum = FakeForum([make_post("renamed", "2026-10-23"), make_post("new", "2026-11-01")])
+    fetch(dataset, forum)
+    assert forum.fetched == ["new"]
+
+
 def test_items_list_filters_posts(dataset):
     forum = FakeForum(
         [
@@ -128,12 +138,19 @@ def test_items_list_filters_posts(dataset):
     assert [item["title"] for item in fetch(dataset, forum)] == ["Post good"]
 
 
-def test_items_list_reports_a_post_it_cannot_fetch(dataset):
+def test_items_list_skips_a_deleted_post(dataset):
     posts = [make_post("gone", "2026-11-01"), make_post("good", "2026-11-02")]
     items = fetch(dataset, FakeForum(posts, deleted={"gone"}))
     assert [item["title"] for item in items] == ["Post good"]
-    with pytest.raises(RuntimeError, match="gone"):
-        dataset.finish()
+    dataset.finish()  # does not fail the run
+
+
+def test_items_list_stops_at_a_post_it_cannot_fetch(dataset):
+    posts = [make_post("broken", "2026-11-01"), make_post("good", "2026-11-02")]
+    forum = FakeForum(posts, broken={"broken"})
+    with pytest.raises(ToolError, match="Something went wrong"):
+        fetch(dataset, forum)
+    assert forum.fetched == ["broken"]
 
 
 def test_items_list_raises_when_the_topic_is_empty(dataset):
