@@ -10,6 +10,7 @@ This serves as the single source of truth for filtering rules and query paramete
 #     required_tags: [],          # At least one must be present
 #     excluded_tags: [],          # None can be present
 #     bypass_tag_check: bool,     # Whether to skip tag checking
+#     topic_id: str,              # EA Forum only: the id of the required tag
 #
 #     # GraphQL query parameters
 #     exclude_events: bool,       # Whether to exclude events in the query
@@ -26,6 +27,7 @@ SOURCE_CONFIG = {
     },
     "eaforum": {
         "required_tags": ["AI safety"],
+        "topic_id": "oNiQsBHA3i837sySD",  # of the "AI safety" topic, for the search
         "excluded_tags": [],
         "bypass_tag_check": False,
         "exclude_events": True,
